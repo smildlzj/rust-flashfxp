@@ -7,6 +7,7 @@
 ## 文档导航
 
 - [架构总览](./overview.md)
+- [文件浏览交互](file-browser-interactions.md)
 - [快速连接](quick-connect.md)
 - [文件查看与编辑](file-editing.md)
 - [FTP 会话日志](ftp-session-log.md)

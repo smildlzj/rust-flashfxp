@@ -15,7 +15,9 @@ cargo test --lib <测试名>          # 单跑一个测试；被 #[ignore] 的�
 ## 自动回归覆盖
 
 - `src/session/ftp_regression_tests.rs`：自建 127.0.0.1 随机端口 FTP 服务，无需预先启动服务器，不读用户数据库。覆盖 ACCT 认证分支、相对初始目录刷新和独立连接下载、列表失败恢复登录目录。下载文件在系统临时目录内创建并清理。
-- `ui/tests/file-pane-context.test.mjs`：执行真实 FilePane 右键回调，覆盖本地/远程面板的删除、重命名、传输，在已有其他选中项或未选中时断言操作显式携带右键目标。
+- `ui/tests/file-pane-context.test.mjs`：执行真实 FilePane 右键与指针回调，覆盖显式右键目标、多选拖动、未选中项下载、完整源路径，以及同栏、断线、Escape 取消和普通点击不触发传输。
+- `ui/tests/language-switch.test.mjs`：覆盖语言切换后的选择目标、双栏键盘选择与传输、目录选择成功与取消，以及连接状态变化后的系统拖入、坐标换算和落点限制。
+- `src-tauri/src/lib.rs` 的 `drop_transfer_tests`：使用临时目录和文件，验证上传源类型识别与缺失路径错误。
 - `ui/tests/site-connection.test.mjs`：覆盖保存凭证连接、临时凭证不写库、取消不连接、匿名登录、站点不存在。
 - `#[ignore]` 的协议集成测试仍依赖下列外部服务，默认单测命令不会运行这些测试。
 
