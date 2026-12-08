@@ -31,7 +31,7 @@ function normalizeEntries(entries) {
 }
 
 /* 地址栏：Win32 组合框（本地缓冲，回车/失焦导航） */
-function AddressCombo({ value, onGo, disabled, history = [] }) {
+function AddressCombo({ value, onGo, onBrowse, disabled, history = [] }) {
   const [buf, setBuf] = useState(value || '')
   const [open, setOpen] = useState(false)
   const wrap = useRef(null)
@@ -50,8 +50,10 @@ function AddressCombo({ value, onGo, disabled, history = [] }) {
                onChange={(e) => setBuf(e.target.value)}
                onKeyDown={(e) => { if (e.key === 'Enter' && buf) { onGo(buf); e.currentTarget.blur() } }}
                onBlur={() => { if (!open && buf && buf !== value) onGo(buf) }} />
-        <button type="button" className="caret" disabled={disabled} title={t("path_history")}
+        <button type="button" className="caret" disabled={disabled} title={t("path_history")} aria-label={t("path_history")}
                 onMouseDown={(e) => e.preventDefault()} onClick={() => setOpen(v => !v)}>▼</button>
+        {onBrowse && <button type="button" className="caret" title={t("browse_folder")} aria-label={t("browse_folder")}
+          onMouseDown={e => e.preventDefault()} onClick={onBrowse}><Ico name="folderOpen" size={14} /></button>}
       </div>
       {open && !disabled && (
         <div className="fx-combo-popup fx-scroll">
@@ -361,9 +363,13 @@ export default function App() {
   // ---- 事件处理 ----
   const handleEvent = (p) => {
     if (p && p.__dropped) {
-      for (const path of p.__dropped.paths || []) {
-        const name = path.split('/').pop()
-        if (name) enqueue('upload', name, false)
+      const { position, paths = [] } = p.__dropped
+      const scale = window.devicePixelRatio || 1
+      const target = position && document.elementFromPoint(position.x / scale, position.y / scale)?.closest('[data-transfer-pane]')
+      if (!stateRef.current.connected || !stateRef.current.remoteDir || target?.dataset.transferPane !== 'remote') return
+      for (const path of new Set(paths)) {
+        const name = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop()
+        if (name) actionsRef.current.enqueue('upload', name, false, path)
       }
       return
     }
@@ -617,16 +623,20 @@ export default function App() {
   }
 
   // ---- 传输 ----
-  const enqueue = (direction, name, isDir) => {
+  const enqueue = (direction, name, isDir, sourcePath) => {
+    if (!connected || !remoteDir) { showNotice(t("not_connected")); return }
     if (!localDir) { showNotice(t("local_directory_is_not_ready_for_transfer")); return }
-    const remote = remoteJoin(remoteDir || '/', name)
-    const local = `${localDir}/${name}`
+    const remote = direction === 'download' && sourcePath ? sourcePath : remoteJoin(remoteDir || '/', name)
+    const local = direction === 'upload' && sourcePath ? sourcePath : `${localDir}/${name}`
     const id = nextId++
     setQueue(qs => [...qs, { id, direction, remote, local, size: 0, transferred: 0, status: 'waiting' }])
     setShowBottom(true)
     if (bottomTab === 'log') setBottomTab('queue')
     addLog(t("queue_value_value", [direction === 'download' ? t("download") : t("upload"), remote]))
-    api.enqueue({ id, direction, remotePath: remote, localPath: local, isDir })
+    api.enqueue({ id, direction, remotePath: remote, localPath: local, isDir }).catch(error => {
+      setQueue(items => items.map(item => item.id === id ? { ...item, status: 'failed', error: errorMessage(error) } : item))
+      showNotice(errorMessage(error))
+    })
   }
 
   const clearFinished = async () => {
@@ -841,13 +851,49 @@ export default function App() {
           return
         }
       }
+      const focusedList = !ctxMenu.menu && e.target?.closest?.('[data-file-list]')
+      if (focusedList && !e.altKey) {
+        const pane = focusedList.dataset.fileList
+        const entries = pane === 'remote' ? sortedRemote : sortedLocal
+        const selection = pane === 'remote' ? remoteSelection : localSelection
+        const setter = pane === 'remote' ? setRemoteSelection : setLocalSelection
+        const select = pane === 'remote' ? setRemoteSel : setLocalSel
+        const command = (e.ctrlKey || e.metaKey) && !e.shiftKey
+        const key = e.key.toLowerCase()
+        if (command && ['a', 'i', 't'].includes(key)) {
+          e.preventDefault()
+          if (key === 't') actionsRef.current.paneAction(pane, 'transfer')
+          else setter(previous => {
+            const selected = new Set(previous?.names)
+            const names = entries.filter(entry => key === 'a' || !selected.has(entry.name)).map(entry => entry.name)
+            return { anchor: names[0], names }
+          })
+          return
+        }
+        if (!e.ctrlKey && !e.metaKey && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+          e.preventDefault()
+          if (!entries.length) return
+          const current = selectedIndex(entries, selection?.names.at(-1))
+          const index = e.key === 'Home' ? 0 : e.key === 'End' ? entries.length - 1
+            : current == null ? (e.key === 'ArrowUp' ? entries.length - 1 : 0)
+            : Math.max(0, Math.min(entries.length - 1, current + (e.key === 'ArrowDown' ? 1 : -1)))
+          select(index, { shiftKey: e.shiftKey })
+          focusedList.querySelectorAll('[data-file-row]')[index]?.scrollIntoView({ block: 'nearest' })
+          return
+        }
+        if (!e.ctrlKey && !e.metaKey && ['F2', 'Insert'].includes(e.key)) {
+          e.preventDefault()
+          actionsRef.current.paneAction(pane, e.key === 'F2' ? 'rename' : 'mkdir')
+          return
+        }
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return
       const a = actionsRef.current
       switch (e.key) {
         case 'F12': e.preventDefault(); api.newSession().catch(e => showNotice(errorMessage(e))); break
         case 'F4': e.preventDefault(); setSiteManagerOpen(true); break
         case 'F6': e.preventDefault(); setOptionsOpen(true); break
-        case 'F7': e.preventDefault(); a.paneAction('local', 'mkdir'); break
+        case 'F7': e.preventDefault(); a.paneAction(activePane, 'mkdir'); break
         case 'Delete': e.preventDefault(); a.paneAction(activePane, 'delete'); break
         case 'Backspace':
           e.preventDefault()
@@ -1175,8 +1221,8 @@ export default function App() {
       { label: t("synchronized_browsing"), checked: syncBrowse, act: () => setSyncBrowse(v => !v) },
     ]},
     { name: t("directory_d"), items: [
-      { label: t("new_folder"), key: 'F7', act: () => paneAction('local', 'mkdir') },
-      { label: t("rename_2"), act: () => paneAction('local', 'rename') },
+      { label: t("new_folder"), key: 'Insert', act: () => paneAction(activePane, 'mkdir') },
+      { label: t("rename_2"), key: 'F2', act: () => paneAction(activePane, 'rename') },
       { label: t("delete"), key: 'Del', act: () => paneAction(activePane, 'delete') },
       { sep: true },
       { label: t("refresh_f5"), key: 'F5', act: () => { refreshLocal(); refreshRemote() } },
@@ -1311,7 +1357,10 @@ export default function App() {
           <IconTip title={t("site_manager_2")}><button className="fx-address-icon" onClick={() => setSiteManagerOpen(true)}><Ico name="miniComputer" size={17} /></button></IconTip>
           <IconTip title={t('bookmarks')}><button className="fx-address-icon" data-bookmark-pane="local" aria-label={t('bookmarks')} onClick={openBookmarks}><Ico name="star" size={17} /></button></IconTip>
           <IconTip title={t("parent_directory")}><button className="fx-address-icon" onClick={localUp}><Ico name="greenUp" size={17} /></button></IconTip>
-          <AddressCombo value={localDir} onGo={navLocal} history={localHistory} />
+          <AddressCombo value={localDir} onGo={navLocal} history={localHistory} onBrowse={async () => {
+            try { const path = await api.pickFolder(); if (path) navLocal(path) }
+            catch (error) { showNotice(errorMessage(error)) }
+          }} />
         </div>
         <div className="fx-address-cell right" style={{ gridColumn: rightCol }}>
           <IconTip title={t("site_manager_2")}><button className="fx-address-icon" onClick={() => setSiteManagerOpen(true)}><Ico name="miniComputer" size={17} /></button></IconTip>
@@ -1333,7 +1382,7 @@ export default function App() {
           onActivate={activateLocal} onAction={(a, target) => paneAction('local', a, target)}
           onAddressGo={navLocal} onHome={() => navLocal(homePath)}
           onContextMenu={ctxMenu.openMenu}
-          onDropTransfer={(dir, name, isDir) => enqueue(dir, name, isDir)} />
+          onDropTransfer={(dir, name, isDir, path) => enqueue(dir, name, isDir, path)} />
         <FilePane highlightRules={highlightRules} pane="remote" title={t("remote_browser")}
           entries={sortedRemote} selectedNames={remoteNames}
           marks={remoteMarks} address={remoteDir || ''} connected={connected && !!remoteDir}
@@ -1344,7 +1393,7 @@ export default function App() {
           onActivate={activateRemote} onAction={(a, target) => paneAction('remote', a, target)}
           onAddressGo={(p) => api.remoteList(p)} onHome={() => api.remoteList('/')}
           onContextMenu={ctxMenu.openMenu}
-          onDropTransfer={(dir, name, isDir) => enqueue(dir, name, isDir)} />
+          onDropTransfer={(dir, name, isDir, path) => enqueue(dir, name, isDir, path)} />
       </div>
 
       {/* ===== 底部：队列窗口 / 日志窗口 ===== */}

@@ -1510,5 +1510,9 @@
   "highlight_external_conflict": {
     "zh": "高亮规则已在其他窗口修改。当前编辑内容已保留；请取消并重新打开此窗口后再编辑。",
     "en": "Highlight rules changed in another window. Your draft is preserved; cancel and reopen this dialog before editing again."
+  },
+  "browse_folder": {
+    "zh": "选择本地文件夹",
+    "en": "Choose local folder"
   }
 }

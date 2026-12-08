@@ -1,5 +1,6 @@
 import React from 'react'
 import {
+  FileText, FileCode, FileArchive, FileImage, FileAudio, FileVideo,
   AppWindow, Zap, PlugZap, Unplug, File as FileIcon, Folder, FolderOpen,
   ArrowUp, Monitor, Network, Star, Pause, Play, House, Globe, CircleX,
   RefreshCw, GitCompareArrows, FolderInput, Trash2, RotateCcw, ListFilter,
@@ -12,6 +13,7 @@ const ICON_MAP = {
   // 通用 / 状态
   app: AppWindow,
   file: FileIcon,
+  text: FileText, code: FileCode, archive: FileArchive, image: FileImage, audio: FileAudio, video: FileVideo,
   folder: Folder,
   folderOpen: FolderOpen,
   network: Network,

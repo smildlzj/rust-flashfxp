@@ -686,3 +686,11 @@ input, textarea, [data-user-select="text"], .fx-select-text { -webkit-user-selec
 .fx-menu-item { position: relative; }
 .fx-menu-submenu { top: -6px; left: calc(100% - 2px); }
 .fx-menu-row:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; background: var(--muted); }
+
+/* Keep file kinds recognizable without replacing the shared icon system. */
+.fx-cell-icon .fx-folder-icon { color: #c18a27; fill: #f5cf74; fill-opacity: .4; }
+.fx-cell-icon .fx-file-icon { color: #64819d; }
+.fx-pane.fx-drop-target { outline: 2px dashed var(--ring); outline-offset: -3px; }
+.fx-list [data-file-row] { touch-action: none; }
+
+.fx-address-combo > .caret:not(:last-child) { border-radius: 0; }

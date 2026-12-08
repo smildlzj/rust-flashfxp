@@ -407,8 +407,23 @@ struct EnqueueArgs {
     is_dir: bool,
 }
 
+impl EnqueueArgs {
+    // Native drops carry absolute paths, but do not tell us whether they are folders.
+    fn resolve_upload_type(&mut self) -> Result<(), String> {
+        if self.direction == "upload" {
+            let metadata = std::fs::metadata(&self.local_path)
+                .map_err(|error| format!("{}: {error}", self.local_path))?;
+            self.is_dir = metadata.is_dir();
+            if !self.is_dir && !metadata.is_file() {
+                return Err(flashfxp_lib::localized!("不支持传输特殊文件: {}", "Cannot transfer special file: {}", self.local_path));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[tauri::command]
-fn enqueue_transfer(window: WebviewWindow, args: EnqueueArgs) -> Result<(), String> {
+fn enqueue_transfer(window: WebviewWindow, mut args: EnqueueArgs) -> Result<(), String> {
     let direction = match args.direction.as_str() {
         "download" => Direction::Download,
         _ => Direction::Upload,
@@ -417,6 +432,7 @@ fn enqueue_transfer(window: WebviewWindow, args: EnqueueArgs) -> Result<(), Stri
     let site_key = instance::site_key(&site);
     let owner = owner(&window)?;
     let session = session(&window)?;
+    args.resolve_upload_type()?;
     // 队列持久化
     let kind = match (direction, args.is_dir) {
         (Direction::Download, false) => "download",
@@ -755,4 +771,24 @@ fn highlight_rules() -> Result<Vec<flashfxp_lib::store::HighlightRule>, String> 
 fn highlight_rules_save(app: AppHandle, rules: Vec<flashfxp_lib::store::HighlightRule>, expected: Vec<flashfxp_lib::store::HighlightRule>) -> Result<(), String> {
     SiteRepo::open().map_err(|e| e.to_string())?.highlight_rules_save_checked(&rules, &expected).map_err(|e| e.to_string())?;
     app.emit("browsing-changed", "highlights").map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod drop_transfer_tests {
+    use super::EnqueueArgs;
+
+    #[test]
+    fn uploads_detect_directories_from_the_actual_source_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = EnqueueArgs { id: 1, direction: "upload".into(), remote_path: "/target".into(), local_path: directory.path().to_string_lossy().into_owned(), is_dir: false };
+        args.resolve_upload_type().unwrap();
+        assert!(args.is_dir);
+        let file = directory.path().join("file.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        args.local_path = file.to_string_lossy().into_owned();
+        args.resolve_upload_type().unwrap();
+        assert!(!args.is_dir);
+        args.local_path = directory.path().join("missing").to_string_lossy().into_owned();
+        assert!(args.resolve_upload_type().is_err());
+    }
 }

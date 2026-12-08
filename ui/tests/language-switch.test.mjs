@@ -10,6 +10,10 @@ import * as quickConnect from '../src/quick-connect.js'
 const source = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8')
 const { code } = await transformWithEsbuild(source, 'App.jsx', { loader: 'jsx', format: 'esm', jsx: 'transform' })
 const states = []
+const refs = []
+let refCursor = 0
+let folderChoice = null
+const enqueued = []
 let cursor = 0
 let newSessions = 0
 const deleted = []
@@ -26,20 +30,20 @@ const react = { ...React, useState: initial => {
   const index = cursor++
   if (!(index in states)) states[index] = typeof initial === 'function' ? initial() : initial
   return [states[index], value => { states[index] = typeof value === 'function' ? value(states[index]) : value }]
-}, useRef: initial => ({ current: initial }), useMemo: fn => fn(), useEffect: (fn, deps) => effects.push({ fn, deps }) }
+}, useRef: initial => { const i = refCursor++; return refs[i] ||= { current: initial } }, useMemo: fn => fn(), useEffect: (fn, deps) => effects.push({ fn, deps }) }
 await module.link(async name => {
   const exports = name === 'react' ? { ...react, default: react }
     : name.includes('i18n') ? i18n
     : name.includes('quick-connect') ? quickConnect
     : name.includes('LanguageContext') ? { useLanguage: () => ({ language: i18n.getLocale(), setLanguage: i18n.setCurrentLocale }) }
-    : name.endsWith('/api.js') ? { api: { setLanguage: async () => {}, homeDir: async () => '/home', sites: async () => [{ id: 1, name: 'Saved Site', host: 'actual.test' }], onFileEditorSave: async handler => { editorSave = handler; return stub }, setWindowTitle: async title => { windowTitles.push(title) }, newSession: async () => { newSessions++ }, deleteLocal: async paths => deleted.push(...paths), deleteRemote: async paths => deleted.push(...paths), localList: async path => listings.push(['local', path]), remoteList: async path => listings.push(['remote', path]) }, init: stub, onEvent: handler => { sessionEvent = handler }, remoteJoin: (base, name) => `${base}/${name}`, remoteParent: stub, humanSize: String }
+    : name.endsWith('/api.js') ? { api: { enqueue: async args => enqueued.push(args), pickFolder: async () => folderChoice, setLanguage: async () => {}, homeDir: async () => '/home', sites: async () => [{ id: 1, name: 'Saved Site', host: 'actual.test' }], onFileEditorSave: async handler => { editorSave = handler; return stub }, setWindowTitle: async title => { windowTitles.push(title) }, newSession: async () => { newSessions++ }, deleteLocal: async paths => deleted.push(...paths), deleteRemote: async paths => deleted.push(...paths), localList: async path => listings.push(['local', path]), remoteList: async path => listings.push(['remote', path]) }, init: stub, onEvent: handler => { sessionEvent = handler }, remoteJoin: (base, name) => `${base}/${name}`, remoteParent: stub, humanSize: String }
     : name.includes('winicons') ? { Ico: stub, FxIconDefs: stub, AppLogo: stub }
     : name.includes('win32') ? Object.fromEntries(['WinMenuBar','WinButton','WinInput','WinCheck','WinDialog','WinFieldset','WinToolButton','WinContextMenu','IconTip'].map(k => [k,stub]).concat([['useWinContextMenu', () => ({ openMenu: (_event, items) => { openContextMenu = items } })]]))
     : { default: stub }
   return new vm.SyntheticModule(Object.keys(exports), function () { for (const [key,value] of Object.entries(exports)) this.setExport(key,value) }, { context })
 })
 await module.evaluate()
-function render() { cursor = 0; return module.namespace.default() }
+function render() { cursor = 0; refCursor = 0; return module.namespace.default() }
 function all(node) {
   if (!node || typeof node !== 'object') return []
   return [node, ...React.Children.toArray(node.props?.children).flatMap(all)]
@@ -339,3 +343,107 @@ test('FTP commands and replies appear in the window log in arrival order', async
     stop()
   }
 })
+
+for (const pane of ['local', 'remote']) {
+  test(`${pane}: keyboard select all, invert and Shift+Down act only on the focused file list`, () => {
+    states[pane === 'local' ? 4 : 8] = ['A.txt', 'B.txt', 'C.txt'].map(name => ({ name, isDir: false }))
+    const filePane = () => all(render()).find(node => node.props?.pane === pane)
+    filePane().props.onSelect(0)
+    const listeners = new Map()
+    context.document.addEventListener = (type, fn) => listeners.set(type, fn)
+    context.document.removeEventListener = type => listeners.delete(type)
+    const list = { dataset: { fileList: pane }, querySelectorAll: () => [] }
+    const press = (key, modifiers = {}, target = { closest: () => list }) => {
+      effects.length = 0
+      render()
+      effects.find(effect => effect.fn.toString().includes('addEventListener("keydown"')).fn()
+      listeners.get('keydown')({ key, target, preventDefault() {}, ...modifiers })
+    }
+    press('a', { ctrlKey: true }, { tagName: 'INPUT' })
+    assert.deepEqual(Array.from(filePane().props.selectedNames), ['A.txt'])
+    press('a', { ctrlKey: true })
+    assert.deepEqual(Array.from(filePane().props.selectedNames), ['A.txt', 'B.txt', 'C.txt'])
+    press('i', { ctrlKey: true })
+    assert.equal(filePane().props.selectedNames.size, 0)
+    filePane().props.onSelect(0)
+    press('ArrowDown', { shiftKey: true })
+    assert.deepEqual(Array.from(filePane().props.selectedNames), ['A.txt', 'B.txt'])
+  })
+}
+
+
+test('local folder browse cancellation preserves the current path; choosing a folder navigates', async () => {
+  const combo = () => all(render()).find(node => node.props?.onBrowse)
+  folderChoice = null
+  const count = listings.length
+  await combo().props.onBrowse()
+  assert.equal(listings.length, count)
+  folderChoice = '/tmp/chosen folder'
+  await combo().props.onBrowse()
+  assert.deepEqual(listings.at(-1), ['local', '/tmp/chosen folder'])
+})
+
+test('native drop uses current connection and full source path, only over the remote pane', async () => {
+  states[0] = false
+  states[3] = '/unrelated'
+  states[7] = '/destination'
+  effects.length = 0
+  render()
+  const stop = effects.find(effect => effect.fn.toString().includes('onEvent(handleEvent)')).fn()
+  await new Promise(setImmediate)
+  states[0] = true
+  states[7] = '/destination'
+  render()
+  let hitPane = 'remote'
+  context.window.devicePixelRatio = 2
+  context.document.elementFromPoint = (x, y) => {
+    assert.equal(x, 300); assert.equal(y, 100)
+    return { closest: () => ({ dataset: { transferPane: hitPane } }) }
+  }
+  const event = { __dropped: { position: { x: 600, y: 200 }, paths: ['/tmp/outside/a.txt'] } }
+  try {
+    const count = enqueued.length
+    sessionEvent(event)
+    assert.equal(enqueued.length, count + 1)
+    assert.equal(enqueued.at(-1).localPath, '/tmp/outside/a.txt')
+    assert.equal(enqueued.at(-1).remotePath, '/destination/a.txt')
+    hitPane = 'local'
+    sessionEvent(event)
+    assert.equal(enqueued.length, count + 1)
+    states[0] = false
+    render()
+    hitPane = 'remote'
+    sessionEvent(event)
+    assert.equal(enqueued.length, count + 1)
+  } finally { stop() }
+})
+
+for (const pane of ['local', 'remote']) {
+  test(`${pane}: Ctrl+T transfers every selected item, F2 and Insert use the focused pane`, () => {
+    states[0] = true
+    states[3] = '/source'
+    states[7] = '/destination'
+    states[pane === 'local' ? 4 : 8] = [{ name: 'A.txt', isDir: false }, { name: 'folder', isDir: true }]
+    const filePane = () => all(render()).find(node => node.props?.pane === pane)
+    filePane().props.onSelect(0)
+    filePane().props.onSelect(1, { ctrlKey: true })
+    const listeners = new Map()
+    context.document.addEventListener = (type, fn) => listeners.set(type, fn)
+    context.document.removeEventListener = type => listeners.delete(type)
+    effects.length = 0
+    render()
+    effects.find(effect => effect.fn.toString().includes('addEventListener("keydown"')).fn()
+    const press = (key, modifiers = {}) => listeners.get('keydown')({ key, ...modifiers, target: { closest: () => ({ dataset: { fileList: pane } }) }, preventDefault() {} })
+    const count = enqueued.length
+    press('t', { ctrlKey: true })
+    assert.equal(enqueued.length, count + 2)
+    assert.ok(enqueued.slice(count).every(item => item.direction === (pane === 'local' ? 'upload' : 'download')))
+    press('F2')
+    const dialog = () => all(render()).find(node => node.props?.open && node.props.title === i18n.t('rename'))
+    assert.ok(dialog())
+    dialog().props.onClose()
+    press('Insert')
+    assert.ok(all(render()).find(node => node.props?.open && node.props.title === i18n.t(pane === 'local' ? 'new_local_folder' : 'new_remote_folder')))
+    all(render()).find(node => node.props?.open && node.props.title === i18n.t(pane === 'local' ? 'new_local_folder' : 'new_remote_folder')).props.onClose()
+  })
+}

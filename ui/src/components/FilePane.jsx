@@ -1,8 +1,20 @@
 import { t, getLocale, formatNumber } from '../i18n.js'
-import React, { useState } from 'react'
+import React, { useRef } from 'react'
 import { highlightColor } from '../highlights.js'
 import { Ico } from '../winicons.jsx'
 import { humanSize, fmtTime } from '../api.js'
+
+export function fileIcon(entry) {
+  if (entry.isDir) return 'folder'
+  const ext = entry.name.split('.').pop().toLowerCase()
+  if (['zip', 'gz', 'bz2', 'xz', 'tar', '7z', 'rar', 'tgz'].includes(ext)) return 'archive'
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'heic'].includes(ext)) return 'image'
+  if (['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a'].includes(ext)) return 'audio'
+  if (['mp4', 'mov', 'avi', 'mkv', 'webm'].includes(ext)) return 'video'
+  if (['js', 'jsx', 'ts', 'tsx', 'rs', 'py', 'html', 'css', 'json', 'toml', 'xml', 'sh', 'yml', 'yaml'].includes(ext)) return 'code'
+  if (['txt', 'md', 'log', 'csv', 'pdf', 'doc', 'docx', 'rtf'].includes(ext)) return 'text'
+  return 'file'
+}
 
 const MARK_TXT = { same: '·', only: '＋', diff: '▲' }
 
@@ -11,22 +23,12 @@ export default function FilePane({
   onNavigate, onRefresh, onFocus, onSelect, onActivate, onAction, onAddressGo, onHome,
   onContextMenu, onDropTransfer, highlightRules = [],
 }) {
-  const [dragOver, setDragOver] = useState(false)
+  const pointerDrag = useRef(null)
+  const suppressClick = useRef(false)
   const files = entries.filter(e => !e.isDir).length
   const dirs = entries.filter(e => e.isDir).length
   const total = entries.reduce((s, e) => s + (e.size || 0), 0)
   const isLocal = pane === 'local'
-
-  // 栏间拖放：本地 → 远程 = 上传；远程 → 本地 = 下载
-  const handleDrop = (ev) => {
-    ev.preventDefault()
-    setDragOver(false)
-    let payload = null
-    try { payload = JSON.parse(ev.dataTransfer.getData('application/x-fx-drag')) } catch {}
-    if (!payload || payload.pane === pane || !connected) return
-    const direction = pane === 'remote' ? 'upload' : 'download'
-    onDropTransfer && onDropTransfer(direction, payload.name, payload.isDir)
-  }
 
   const rowMenu = (e, i) => {
     const target = entries[i]
@@ -37,15 +39,15 @@ export default function FilePane({
     const fileActionDisabled = !hasFile || (!isLocal && !connected)
     onSelect(i, { context: true })
     onContextMenu && onContextMenu(e, [
-      { label: isLocal ? t("transfer_upload_to_remote") : t("transfer_download_to_local"), disabled: !connected, act: () => onAction('transfer', target) },
+      { label: isLocal ? t("transfer_upload_to_remote") : t("transfer_download_to_local"), key: 'Ctrl+T', disabled: !connected, act: () => onAction('transfer', target) },
       { sep: true },
       { label: t("view_file"), key: 'Ctrl+V', disabled: fileActionDisabled, act: () => onAction('view', target) },
       { label: t("edit_file"), key: 'Ctrl+E', disabled: fileActionDisabled, act: () => onAction('edit', target) },
       { sep: true },
-      { label: t("rename_2"), act: () => onAction('rename', target) },
+      { label: t("rename_2"), key: 'F2', act: () => onAction('rename', target) },
       { label: t("delete"), key: 'Del', act: () => onAction('delete', target) },
       { sep: true },
-      { label: t("new_folder"), key: 'F7', act: () => onAction('mkdir') },
+      { label: t("new_folder"), key: 'Insert', act: () => onAction('mkdir') },
       { label: t("refresh"), key: 'F5', act: onRefresh },
       { sep: true },
       { label: t("compare_with_other_pane"), disabled: !connected, act: () => onAction('compare') },
@@ -61,7 +63,7 @@ export default function FilePane({
       { label: t("parent_directory"), act: onNavigate },
       { label: isLocal ? t("home_directory") : t("root_directory"), act: onHome },
       { sep: true },
-      { label: t("new_folder"), key: 'F7', act: () => onAction('mkdir') },
+      { label: t("new_folder"), key: 'Insert', act: () => onAction('mkdir') },
       { label: t("compare_with_other_pane"), disabled: !connected, act: () => onAction('compare') },
       { label: t("clear_comparison_marks"), act: () => onAction('clear-compare') },
       { sep: true },
@@ -78,16 +80,12 @@ export default function FilePane({
 
   return (
     <div
-      className="fx-pane"
-      style={{ outline: dragOver ? '2px dotted #316ac5' : undefined, outlineOffset: -3 }}
-      onDragOver={(ev) => {
-        if (!connected) return
-        ev.preventDefault()
-        ev.dataTransfer.dropEffect = 'copy'
-        setDragOver(true)
+      className="fx-pane" data-transfer-pane={pane}
+      onKeyDown={ev => {
+        if (ev.key !== 'Escape') return
+        pointerDrag.current = null
+        document.querySelectorAll('[data-transfer-pane]').forEach(el => el.classList.remove('fx-drop-target'))
       }}
-      onDragLeave={() => setDragOver(false)}
-      onDrop={handleDrop}
     >
       {/* 文件列表（ListView 报表） */}
       <div className="fx-list-wrap fx-scroll" data-file-list={pane} tabIndex={0}
@@ -122,14 +120,46 @@ export default function FilePane({
               <tr
                 key={e.name}
                 data-file-row
-                draggable
+                draggable={false}
                 className={`${selectedNames.has(e.name) ? 'fx-selected' : ''} ${marks && marks[e.name] ? `fx-mark-${marks[e.name]}` : ''}`}
-                onDragStart={(ev) => {
-                  ev.dataTransfer.setData('application/x-fx-drag', JSON.stringify({ pane, name: e.name, isDir: e.isDir }))
-                  ev.dataTransfer.setData('text/plain', e.name)
-                  ev.dataTransfer.effectAllowed = 'copy'
+                onPointerDown={ev => {
+                  if (ev.button !== 0) return
+                  suppressClick.current = false
+                  ev.currentTarget.closest?.('[data-file-list]')?.focus({ preventScroll: true })
+                  pointerDrag.current = {
+                    x: ev.clientX, y: ev.clientY,
+                    entries: (selectedNames.has(e.name) ? entries.filter(item => selectedNames.has(item.name)) : [e])
+                      .map(item => ({ ...item, path: `${(address || '').replace(/\/$/, '')}/${item.name}` })),
+                  }
+                  ev.currentTarget.setPointerCapture(ev.pointerId)
+                }}
+                onPointerMove={ev => {
+                  const drag = pointerDrag.current
+                  if (!drag || Math.hypot(ev.clientX - drag.x, ev.clientY - drag.y) < 5) return
+                  drag.moved = true
+                  ev.preventDefault()
+                  const target = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-transfer-pane]')
+                  document.querySelectorAll('[data-transfer-pane]').forEach(el => {
+                    el.classList.toggle('fx-drop-target', connected && el === target && el.dataset.transferPane !== pane)
+                  })
+                }}
+                onPointerUp={ev => {
+                  const drag = pointerDrag.current
+                  pointerDrag.current = null
+                  if (!drag?.moved) return
+                  suppressClick.current = true
+                  const target = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-transfer-pane]')
+                  document.querySelectorAll('[data-transfer-pane]').forEach(el => el.classList.remove('fx-drop-target'))
+                  if (!connected || !target || target.dataset.transferPane === pane) return
+                  const direction = pane === 'local' ? 'upload' : 'download'
+                  for (const entry of drag.entries) onDropTransfer?.(direction, entry.name, entry.isDir, entry.path)
+                }}
+                onLostPointerCapture={() => {
+                  pointerDrag.current = null
+                  document.querySelectorAll('[data-transfer-pane]').forEach(el => el.classList.remove('fx-drop-target'))
                 }}
                 onClick={ev => {
+                  if (suppressClick.current) { suppressClick.current = false; return }
                   ev.currentTarget.closest('[data-file-list]')?.focus({ preventScroll: true })
                   onSelect(i, ev)
                 }}
@@ -139,7 +169,7 @@ export default function FilePane({
                 <td title={e.name}>
                   <div className="fx-cell">
                     <span className="fx-cell-icon">
-                      <Ico name={e.isDir ? 'folder' : 'file'} size={16} />
+                      <Ico name={fileIcon(e)} size={16} className={e.isDir ? 'fx-folder-icon' : 'fx-file-icon'} />
                     </span>
                     <span className="fx-cell-name" style={{ color: selectedNames.has(e.name) ? undefined : highlightColor(e.name, highlightRules) }}>{e.name}</span>
                     {marks && marks[e.name] && <span className="fx-mark">{MARK_TXT[marks[e.name]]}</span>}

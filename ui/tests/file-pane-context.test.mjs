@@ -9,11 +9,11 @@ import { transformWithEsbuild } from 'vite'
 
 const source = await readFile(new URL('../src/components/FilePane.jsx', import.meta.url), 'utf8')
 const { code } = await transformWithEsbuild(source, 'FilePane.jsx', { loader: 'jsx', format: 'esm', jsx: 'transform' })
-const context = vm.createContext({})
+const context = vm.createContext({ document: { elementFromPoint: () => ({ closest: () => ({ dataset: { transferPane: 'remote' } }) }), querySelectorAll: () => [] } })
 const module = new vm.SourceTextModule(code, { context })
 await module.link(async name => {
   const exports = name === 'react'
-    ? { default: React, useState: initial => [initial, () => {}] }
+    ? { default: React, useState: initial => [initial, () => {}], useRef: initial => ({ current: initial }) }
     : name.includes('highlights') ? highlights
     : name.includes('i18n') ? i18n
     : name.includes('winicons') ? { Ico: () => null }
@@ -83,4 +83,40 @@ test('remote file menu exposes View and Edit, with shortcuts', () => {
   findRow(element).props.onContextMenu({})
   assert.deepEqual(Array.from(menu.filter(item => ['Ctrl+V', 'Ctrl+E'].includes(item.key)), item => item.label),
     ['查看文件', '编辑文件'])
+})
+
+test('dragging a selected row transfers the full selection with source paths', () => {
+  const entries = [{ name: 'A.txt', isDir: false }, { name: 'B.txt', isDir: true }]
+  const transfers = []
+  const draggable = FilePane({ pane: 'local', entries, selectedNames: new Set(['A.txt', 'B.txt']), address: '/source', connected: true, onDropTransfer: (...args) => transfers.push(args) })
+  const row = findRow(draggable)
+  row.props.onPointerDown({ button: 0, clientX: 1, clientY: 1, pointerId: 1, currentTarget: { setPointerCapture() {} } })
+  row.props.onPointerMove({ clientX: 80, clientY: 1, preventDefault() {} })
+  row.props.onPointerUp({ clientX: 80, clientY: 1 })
+  assert.deepEqual(transfers.map(args => Array.from(args)), [['upload', 'A.txt', false, '/source/A.txt'], ['upload', 'B.txt', true, '/source/B.txt']])
+})
+
+test('pointer drag ignores same-pane drops, disconnected sessions, cancellation and ordinary clicks', () => {
+  for (const scenario of ['same-pane', 'offline', 'escape', 'click']) {
+    const transfers = []
+    context.document.elementFromPoint = () => ({ closest: () => ({ dataset: { transferPane: scenario === 'same-pane' ? 'local' : 'remote' } }) })
+    const tree = FilePane({ pane: 'local', address: '/source', entries: [{ name: 'B.txt' }], selectedNames: new Set(), connected: scenario !== 'offline', onDropTransfer: (...args) => transfers.push(args) })
+    const row = findRow(tree)
+    row.props.onPointerDown({ button: 0, clientX: 1, clientY: 1, pointerId: 1, currentTarget: { setPointerCapture() {} } })
+    if (scenario !== 'click') row.props.onPointerMove({ clientX: 80, clientY: 1, preventDefault() {} })
+    if (scenario === 'escape') tree.props.onKeyDown({ key: 'Escape' })
+    row.props.onPointerUp({ clientX: 80, clientY: 1 })
+    assert.equal(transfers.length, 0, scenario)
+  }
+})
+
+test('dragging an unselected remote file downloads only that file from its original path', () => {
+  context.document.elementFromPoint = () => ({ closest: () => ({ dataset: { transferPane: 'local' } }) })
+  const transfers = []
+  const tree = FilePane({ pane: 'remote', address: '/remote', entries: [{ name: 'A.txt' }, { name: 'B.txt', isDir: false }], selectedNames: new Set(['A.txt']), connected: true, onDropTransfer: (...args) => transfers.push(args) })
+  const row = findRow(tree)
+  row.props.onPointerDown({ button: 0, clientX: 1, clientY: 1, pointerId: 1, currentTarget: { setPointerCapture() {} } })
+  row.props.onPointerMove({ clientX: 80, clientY: 1, preventDefault() {} })
+  row.props.onPointerUp({ clientX: 80, clientY: 1 })
+  assert.deepEqual(transfers.map(args => Array.from(args)), [['download', 'B.txt', false, '/remote/B.txt']])
 })
