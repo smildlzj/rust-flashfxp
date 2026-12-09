@@ -125,12 +125,37 @@ impl SftpBackend {
     }
 
     pub async fn delete(&mut self, path: &str) -> Result<(), String> {
-        let md = self.sftp.metadata(path).await;
-        let r = match md {
-            Ok(m) if m.file_type().is_dir() => self.sftp.remove_dir(path).await,
-            _ => self.sftp.remove_file(path).await,
-        };
-        r.map_err(|e| crate::localized!("删除失败: {e}", "Deletion failed: {e}"))
+        // Post-order traversal: SFTP RMDIR only removes empty directories.
+        // LSTAT avoids traversing symbolic links, including dangling links.
+        // Use the raw SFTP listing so deletion never changes the browsing cwd.
+        let mut pending = vec![(path.to_owned(), false)];
+        while let Some((current, visited)) = pending.pop() {
+            let result = if visited {
+                self.sftp.remove_dir(&current).await
+            } else {
+                let md = self.sftp.symlink_metadata(&current).await.map_err(|e| {
+                    crate::localized!("读取远程条目「{current}」失败: {e}", "Failed to inspect remote entry \"{current}\": {e}")
+                })?;
+                if md.file_type().is_dir() {
+                    let entries = self.sftp.read_dir(&current).await.map_err(|e| {
+                        crate::localized!("列出远程目录「{current}」失败: {e}", "Failed to list remote directory \"{current}\": {e}")
+                    })?;
+                    pending.push((current.clone(), true));
+                    for entry in entries {
+                        let name = entry.file_name();
+                        if name == "." || name == ".." { continue; }
+                        if name.is_empty() || name.contains('/') || name.contains('\0') {
+                            return Err(crate::localized!("远程目录「{current}」包含无效条目名", "Remote directory \"{current}\" contains an invalid entry name"));
+                        }
+                        pending.push((crate::bus::remote_join(&current, &name), false));
+                    }
+                    continue;
+                }
+                self.sftp.remove_file(&current).await
+            };
+            result.map_err(|e| crate::localized!("删除远程条目「{current}」失败: {e}", "Failed to delete remote entry \"{current}\": {e}"))?;
+        }
+        Ok(())
     }
 
     pub async fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
@@ -338,6 +363,10 @@ impl SftpBackend {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "sftp_delete_tests.rs"]
+mod delete_tests;
 
 #[cfg(test)]
 mod tests {

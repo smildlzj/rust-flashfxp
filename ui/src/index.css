@@ -413,7 +413,7 @@ input, textarea, [data-user-select="text"], .fx-select-text { -webkit-user-selec
 }
 .fx-combo-item:hover { background: var(--muted); }
 .fx-combo-empty { padding: 8px; color: var(--muted-foreground); font-size: 12px; }
-.fx-addr-folder { width: 14px; height: 14px; flex: none; margin: 3px 2px 3px 4px; }
+.fx-addr-folder { width: 14px; height: 14px; flex: none; align-self: center; margin: 0 2px 0 4px; }
 
 /* ---------- 主区三栏 ---------- */
 .fx-main {
