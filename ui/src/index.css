@@ -694,3 +694,6 @@ input, textarea, [data-user-select="text"], .fx-select-text { -webkit-user-selec
 .fx-list [data-file-row] { touch-action: none; }
 
 .fx-address-combo > .caret:not(:last-child) { border-radius: 0; }
+
+/* Keep long filenames readable inside the delete confirmation dialog. */
+.fx-delete-confirmation { min-width: 0; overflow-wrap: anywhere; white-space: normal; }

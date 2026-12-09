@@ -14,6 +14,7 @@ const refs = []
 let refCursor = 0
 let folderChoice = null
 const enqueued = []
+const cancelledTransfers = []
 let cursor = 0
 let newSessions = 0
 const deleted = []
@@ -36,7 +37,7 @@ await module.link(async name => {
     : name.includes('i18n') ? i18n
     : name.includes('quick-connect') ? quickConnect
     : name.includes('LanguageContext') ? { useLanguage: () => ({ language: i18n.getLocale(), setLanguage: i18n.setCurrentLocale }) }
-    : name.endsWith('/api.js') ? { api: { enqueue: async args => enqueued.push(args), pickFolder: async () => folderChoice, setLanguage: async () => {}, homeDir: async () => '/home', sites: async () => [{ id: 1, name: 'Saved Site', host: 'actual.test' }], onFileEditorSave: async handler => { editorSave = handler; return stub }, setWindowTitle: async title => { windowTitles.push(title) }, newSession: async () => { newSessions++ }, deleteLocal: async paths => deleted.push(...paths), deleteRemote: async paths => deleted.push(...paths), localList: async path => listings.push(['local', path]), remoteList: async path => listings.push(['remote', path]) }, init: stub, onEvent: handler => { sessionEvent = handler }, remoteJoin: (base, name) => `${base}/${name}`, remoteParent: stub, humanSize: String }
+    : name.endsWith('/api.js') ? { api: { cancelTransfer: async id => cancelledTransfers.push(id), enqueue: async args => enqueued.push(args), pickFolder: async () => folderChoice, setLanguage: async () => {}, homeDir: async () => '/home', sites: async () => [{ id: 1, name: 'Saved Site', host: 'actual.test' }], onFileEditorSave: async handler => { editorSave = handler; return stub }, setWindowTitle: async title => { windowTitles.push(title) }, newSession: async () => { newSessions++ }, deleteLocal: async paths => deleted.push(...paths), deleteRemote: async paths => deleted.push(...paths), localList: async path => listings.push(['local', path]), remoteList: async path => listings.push(['remote', path]) }, init: stub, onEvent: handler => { sessionEvent = handler }, remoteJoin: (base, name) => `${base}/${name}`, remoteParent: stub, humanSize: String }
     : name.includes('winicons') ? { Ico: stub, FxIconDefs: stub, AppLogo: stub }
     : name.includes('win32') ? Object.fromEntries(['WinMenuBar','WinButton','WinInput','WinCheck','WinDialog','WinFieldset','WinToolButton','WinContextMenu','IconTip'].map(k => [k,stub]).concat([['useWinContextMenu', () => ({ openMenu: (_event, items) => { openContextMenu = items } })]]))
     : { default: stub }
@@ -447,3 +448,38 @@ for (const pane of ['local', 'remote']) {
     all(render()).find(node => node.props?.open && node.props.title === i18n.t(pane === 'local' ? 'new_local_folder' : 'new_remote_folder')).props.onClose()
   })
 }
+
+
+test('active transfer can be cancelled from its row button and context menu', async () => {
+  states[18] = [
+    { id: 9001, local: '/tmp/file', remote: '/file', status: 'active', size: 100, transferred: 20 },
+    { id: 9002, local: '/tmp/done', remote: '/done', status: 'done', size: 100, transferred: 100 },
+  ]
+  const tree = all(render())
+  const row = tree.find(n => n.type === 'tr' && all(n).some(cell => cell.type === 'td' && cell.props.title === '/file'))
+  row.props.onContextMenu({})
+  const cancel = openContextMenu.find(item => item.label === i18n.t('cancel_transfer'))
+  assert.equal(cancel.disabled, false)
+  const before = cancelledTransfers.length
+  await cancel.act()
+  const button = all(row).find(n => n.type === 'button' && n.props.title === i18n.t('cancel_transfer'))
+  assert.ok(button)
+  await button.props.onClick()
+  assert.deepEqual(cancelledTransfers.slice(before), [9001, 9001])
+  const done = tree.find(n => n.type === 'tr' && all(n).some(cell => cell.type === 'td' && cell.props.title === '/done'))
+  done.props.onContextMenu({})
+  assert.equal(openContextMenu[0].disabled, true)
+  assert.equal(all(done).some(n => n.type === 'button' && n.props.title === i18n.t('cancel_transfer')), false)
+})
+
+test('toolbar aborts current transfer without cancelling queued or restored items', async () => {
+  states[18] = [
+    { id: 9101, local: '/tmp/one', remote: '/one', status: 'active' },
+    { id: 9102, local: '/tmp/two', remote: '/two', status: 'waiting' },
+    { id: 9103, local: '/tmp/three', remote: '/three', status: 'waiting', restored: true },
+  ]
+  const before = cancelledTransfers.length
+  const abort = all(render()).find(n => n.props?.icon === 'cancel' && n.props.big)
+  await abort.props.onClick()
+  assert.deepEqual(cancelledTransfers.slice(before), [9101])
+})

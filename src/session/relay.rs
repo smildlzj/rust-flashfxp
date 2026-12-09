@@ -8,7 +8,8 @@ use crate::session::{ftp_log::with_ftp_events, RemoteSession};
 /// 站点互传：源站点与目标站点各持独立连接，数据经内存流水线直转（不落盘）。
 /// 有界通道（8×256KB）做背压：目标端写不动时源端自动暂停读取。
 pub async fn run_relay(task: RelayTask, event_tx: Sender<UiEvent>) {
-    let result = exec_relay(&task, &event_tx).await;
+    let result = super::ftp::cancellable(task.id, exec_relay(&task, &event_tx)).await;
+    super::ftp::take_cancelled(task.id);
     let _ = event_tx.send(UiEvent::TransferFinished {
         id: task.id,
         ok: result.is_ok(),

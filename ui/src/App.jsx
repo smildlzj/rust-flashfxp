@@ -644,6 +644,14 @@ export default function App() {
     await api.queueClearFinished()
   }
 
+  const abortCurrent = async () => {
+    const current = queue.find(q => q.status === 'active')
+      || queue.find(q => q.status === 'waiting' && !q.restored)
+    if (!current) return
+    try { await api.cancelTransfer(current.id) }
+    catch (error) { showNotice(errorMessage(error)) }
+  }
+
   const cancelWaiting = () => {
     const items = queue.filter(q => q.status === 'waiting')
     if (!items.length) { showNotice(t("no_waiting_transfers_in_queue")); return }
@@ -1319,7 +1327,7 @@ export default function App() {
           </div>
           <WinToolButton icon="disconnect" size={35} big title={t("disconnect")} disabled={!connected}
                          onClick={() => api.disconnect()} />
-          <WinToolButton icon="cancel" size={33} big title={t("cancel_waiting_transfers")} onClick={cancelWaiting} />
+          <WinToolButton icon="cancel" size={33} big title={t("abort_current_transfer")} disabled={!queue.some(q => q.status === 'active' || (q.status === 'waiting' && !q.restored))} onClick={abortCurrent} />
           <WinToolButton icon="playBig" size={33} big title={t("resume_pending_transfers")} onClick={resumeRestored} />
           <WinToolButton icon="folderTransfer" size={33} big title={t("site_to_site_transfer")} disabled={!connected}
                          onClick={() => setRelayOpen(true)} />
@@ -1428,7 +1436,7 @@ export default function App() {
                     <tbody>
                       {queue.map((q, i) => (
                         <tr key={q.id} onContextMenu={(e) => ctxMenu.openMenu(e, [
-                          { label: t("cancel_transfer"), disabled: q.status !== 'waiting', act: () => api.cancelTransfer(q.id) },
+                          { label: t("cancel_transfer"), disabled: !['waiting', 'active'].includes(q.status), act: () => api.cancelTransfer(q.id) },
                           { sep: true },
                           { label: t("copy_name"), act: () => navigator.clipboard?.writeText(q.remote) },
                         ])}>
@@ -1445,7 +1453,7 @@ export default function App() {
                               <span style={{ color: q.status === 'failed' ? '#c00000' : q.status === 'done' ? '#008000' : '#303030' }}>
                                 {q.status === 'waiting' ? (q.restored ? t("awaiting_resume") : t("waiting")) : q.status === 'active' ? t("transferring") : q.status === 'done' ? t("completed_2") : (q.cancelled ? t("cancelled") : t("failed"))}
                               </span>
-                              {q.status === 'waiting' && <button className="x" title={t("cancel_transfer")} onClick={() => api.cancelTransfer(q.id)}>✕</button>}
+                              {['waiting', 'active'].includes(q.status) && <button className="x" title={t("cancel_transfer")} onClick={() => api.cancelTransfer(q.id)}>✕</button>}
                             </div>
                           </td>
                         </tr>
@@ -1558,7 +1566,7 @@ export default function App() {
           onKeyDown={(e) => { if (e.key === 'Enter' && prompt) { prompt.apply(prompt.value); setPrompt(null) } }} />
       </WinDialog>
 
-      <WinDialog open={!!deleteConfirmation} title={t("delete")} width={330}
+      <WinDialog open={!!deleteConfirmation} title={t("delete")} width={330} contentClassName="fx-delete-confirmation"
         onClose={() => setDeleteConfirmation(null)}
         footer={<>
           <WinButton variant="outline" onClick={() => setDeleteConfirmation(null)}>{t("cancel")}</WinButton>

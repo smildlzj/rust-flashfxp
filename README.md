@@ -98,6 +98,7 @@ This checklist follows the categories in the [official FlashFXP feature list](ht
 ### Connections, authentication, and proxies
 
 - [x] FTP connections and Quick Connect.
+- [x] Quick Connect protocol selection, URL parsing, connection history without stored passwords, and saving a connection as a site.
 - [x] Explicit and implicit FTPS.
 - [x] SFTP connections, currently with password authentication only.
 - [x] Active/passive FTP modes; active-mode compatibility through proxies is not fully validated.
@@ -118,7 +119,9 @@ This checklist follows the categories in the [official FlashFXP feature list](ht
 
 - [x] Uploads, downloads, and recursive directory transfers.
 - [x] Interrupted-transfer resume, subject to protocol, server, and file state.
-- [x] Transfer queue, progress, status, cancellation, and clearing completed tasks.
+- [x] Transfer queue, progress, status, and clearing completed tasks.
+- [x] Cancel waiting or active uploads, downloads, and streamed site transfers, including connection setup and stalled network I/O.
+- [x] Toolbar abort for the current transfer; separate cancellation of waiting tasks.
 - [x] Queue persistence and recovery after restart, with manual resumption.
 - [x] Drag transfers between panes and file drops from the system.
 - [x] Streaming site-to-site transfers through local memory, without intermediate files; recursive directories supported.
@@ -127,7 +130,8 @@ This checklist follows the categories in the [official FlashFXP feature list](ht
 - [ ] Upload/download and per-site speed limits; buffer tuning.
 - [ ] Automatic ASCII/Binary selection; FTP currently uses binary mode.
 - [ ] Comprehensive overwrite rules, selective transfers, and skip lists.
-- [ ] Queue pause/resume, priorities, reordering, and queue file import/export.
+- [ ] Pause/resume an active queue or stop the queue after the current file finishes.
+- [ ] Queue priorities, reordering, and queue file import/export.
 - [ ] Resume rollback verification and SFV / CRC integrity checks.
 - [ ] Scheduled transfers, background scheduled tasks, and email notifications.
 - [ ] Automatic exit, shutdown, and other post-transfer actions.
@@ -135,7 +139,10 @@ This checklist follows the categories in the [official FlashFXP feature list](ht
 ### Browsing and file management
 
 - [x] Dual panes, directory trees, typed paths, history, and name/size/time sorting.
-- [x] Directory creation, file/directory renaming and deletion, and path copying.
+- [x] Directory creation, file/directory renaming, file deletion, empty-directory deletion, and path copying.
+- [x] Recursive deletion of local and SFTP directories; SFTP symbolic links are removed without traversing their targets.
+- [ ] Recursive deletion of nonempty FTP/FTPS directories.
+- [x] Shift-range and Ctrl/Cmd multi-selection, select all/invert, batch transfers, and batch deletion.
 - [x] Synchronized browsing through linked navigation, without automatic file synchronization.
 - [x] Current-directory comparison by name and size, marking missing entries and size differences.
 - [x] FTP FEAT detection and MLSD listings, with traditional LIST compatibility.
@@ -146,7 +153,7 @@ This checklist follows the categories in the [official FlashFXP feature list](ht
 - [ ] Automatic directory synchronization and mirroring.
 - [ ] Remote search and recursive directory space calculation.
 - [ ] Unix permission changes, recursive chmod, and file attribute editing.
-- [ ] Same-side file copying/moving, batch multi-selection, and transfer-as-name operations.
+- [ ] Same-side file copying/moving and transfer-as-name operations.
 - [x] Remote viewing and editing, manual or automatic upload on save, multiple open files, and file associations. The built-in editor supports UTF-8 text, and managed files are limited to 2 MiB.
 - [x] Folder bookmarks with local/remote paths and synchronized-browsing settings; ordered filename-mask color rules.
 - [ ] Marked lists and file filtering.
@@ -167,13 +174,17 @@ This checklist follows the categories in the [official FlashFXP feature list](ht
 
 - [x] Queue/log tabs and side-by-side display, adjustable dividers, and saved dimensions.
 - [x] Saved window geometry and tray show/hide/quit; native titles identify connected sites in Dock/Window menus.
-- [x] Common shortcuts, layout visibility preferences, and deletion confirmation.
+- [x] Common shortcuts, layout visibility preferences, and deletion confirmation with wrapping long filenames.
+- [x] Local folder picker, keyboard navigation and name-prefix selection, and file-type icons.
+- [x] FTP/FTPS command and reply logs with authentication arguments masked; per-window log selection, copying, and clearing.
 - [x] Independent session windows through F12 or macOS ⌘N, sharing one application, site configuration, language, and Dock icon.
 - [ ] Tabbed sessions within one window or multiple remote sites displayed together.
 - [ ] Transfer-rate graphs, compact transfer view, and Windows Jump Lists.
 - [x] Simplified Chinese / English switching for the interface, application messages, and tray; existing logs and user data retain their original text.
 - [ ] Custom themes, fonts, colors, toolbars, and additional languages.
-- [ ] Sound events and online updates.
+- [x] Manual GitHub update checks, platform installer download, SHA-256 verification, and opening the system installer; installation remains user-controlled.
+- [ ] Background update checks and unattended installation.
+- [ ] Sound events.
 
 Additional reference: FlashFXP's [Sites menu](https://www.flashfxp.com/webhelp/Topics/sites-menu.htm), [site context menu](https://www.flashfxp.com/webhelp/Topics/site_manager_right_click.htm), [Tools menu](https://www.flashfxp.com/webhelp/Topics/tools-menu.htm), [transfer settings](https://www.flashfxp.com/webhelp/Topics/site-manager-ftp-transfer-tab.htm), [custom commands](https://www.flashfxp.com/webhelp/Topics/custom-command-list.htm), and [preferences](https://s.flashfxp.com/webhelp/Topics/preferences.htm).
 

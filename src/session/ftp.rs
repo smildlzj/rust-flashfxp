@@ -799,33 +799,21 @@ async fn run_transfers(
 ) {
     let mut session: Option<RemoteSession> = None;
     while let Some(task) = task_rx.recv().await {
-        // 任务开始前检查是否已被取消
-        if crate::session::ftp::take_cancelled(task.id) {
-            let _ = event_tx.send(UiEvent::TransferFinished {
-                id: task.id,
-                ok: false,
-                error: Some(crate::localized!("已取消", "Cancelled")),
-            });
-            continue;
-        }
-        if session.is_none() {
-            match RemoteSession::open(&site, proxy.as_ref()).await {
-                Ok(s) => session = Some(s),
-                Err(e) => {
-                    notify(&event_tx, e);
-                    let _ = event_tx.send(UiEvent::TransferFinished {
-                        id: task.id,
-                        ok: false,
-                        error: Some(crate::localized!("无法建立传输连接", "Unable to establish transfer connection")),
-                    });
-                    continue;
+        let result = cancellable(task.id, async {
+            if session.is_none() {
+                match RemoteSession::open(&site, proxy.as_ref()).await {
+                    Ok(s) => session = Some(s),
+                    Err(e) => {
+                        notify(&event_tx, e);
+                        return Err(crate::localized!("无法建立传输连接", "Unable to establish transfer connection"));
+                    }
                 }
             }
-        }
-        let s = session.as_mut().unwrap();
-        let result = exec_task(s, &task, &event_tx).await;
+            exec_task(session.as_mut().unwrap(), &task, &event_tx).await
+        }).await;
+        take_cancelled(task.id);
         if result.is_err() {
-            session = None; // 连接可能已坏，下个任务重连
+            session = None; // Cancelled protocol operations cannot safely reuse their connection.
         }
         let _ = event_tx.send(UiEvent::TransferFinished {
             id: task.id,
@@ -942,10 +930,38 @@ fn walk_local(
     Ok(())
 }
 
-/// 取消标记（由 Tauri 命令写入；传输 worker 在任务开始前消费）
+/// Run one task with cancellation covering connection setup, listing and data I/O.
+/// Callers must discard any borrowed session after an error: a dropped FTP
+/// operation may leave unread replies on its control connection.
+pub(super) async fn cancellable<T>(
+    id: u64,
+    operation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    // Subscribe before checking the flag, so a concurrent cancellation cannot
+    // fall between the check and registration of the wake-up notification.
+    let mut changes = cancel_changes().subscribe();
+    tokio::select! {
+        biased;
+        _ = async {
+            loop {
+                if take_cancelled(id) { return; }
+                let _ = changes.changed().await;
+            }
+        } => Err(crate::localized!("已取消", "Cancelled")),
+        result = operation => result,
+    }
+}
+
+fn cancel_changes() -> &'static tokio::sync::watch::Sender<()> {
+    static CHANGES: std::sync::OnceLock<tokio::sync::watch::Sender<()>> = std::sync::OnceLock::new();
+    CHANGES.get_or_init(|| tokio::sync::watch::channel(()).0)
+}
+
+/// Mark a queued task as cancelled and wake active transfer workers.
 pub fn mark_cancelled(id: u64) {
     let set = CANCEL_SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     let _ = set.lock().map(|mut s| s.insert(id));
+    cancel_changes().send_replace(());
 }
 
 pub fn take_cancelled(id: u64) -> bool {

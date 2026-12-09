@@ -70,7 +70,6 @@ npm --prefix ui run test            # 前端测试（ui/tests/）
 - Tauri 2：事件 listen 需 `capabilities/default.json` 含 `core:default`；系统拖入文件走 `tauri://drag-drop` 事件。
 - 前后端字段名兼容：Rust `Entry.is_dir` ↔ 前端 `isDir`，在 `api.js` 的 `normalizeEntries()` 做双字段兼容。
 - 本地文件操作 command 必须 `await spawn_blocking(...)` 后再返回，否则前端立即刷新看不到结果（曾有时序竞态）。
-- 更多踩坑细节与每轮迭代记录见 `docs/plans/HANDOFF.md`（本地文档，不入库）。
 
 ## 关联文档
 

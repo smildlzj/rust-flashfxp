@@ -67,11 +67,13 @@
 
 ### 队列传输
 
-`UiCmd::Enqueue` → `run_transfers` 逐任务：先查取消标记 → 懒建独立连接 → `exec_task`（单文件或目录递归 walk：先建全部目录再传文件）→ `TransferStarted/Progress/Finished`；任务失败丢弃连接，下个任务重连。
+`UiCmd::Enqueue` → `run_transfers` 逐任务懒建独立连接 → `exec_task`（单文件或目录递归 walk：先建全部目录再传文件）→ `TransferStarted/Progress/Finished`。`cancellable` 用 `watch` 唤醒与 `tokio::select!` 监听任务取消，覆盖连接、远程枚举与数据读写；取消或失败均丢弃传输连接，下个任务重连。取消不删除已传输的部分文件。
+
+工具栏红叉中止当前任务；队列菜单取消等待任务；行内与右键可取消等待中或进行中的任务。恢复任务仍需手动提交，不因中止其他任务而自动恢复。
 
 ### 站点互传
 
-`UiCmd::RelayEnqueue` → `run_relay`（src/session/relay.rs）→ 源/目标各开独立 `RemoteSession` → `relay_file` 以 `tokio::join!` 并发 `read_chunks`（源读）与 `write_chunks`（目标写），中间 8×256KB 有界通道做背压——目标写不动时源端自动暂停。
+`UiCmd::RelayEnqueue` → `run_relay`（src/session/relay.rs，以 `cancellable` 覆盖整个任务）→ 源/目标各开独立 `RemoteSession` → `relay_file` 以 `tokio::join!` 并发 `read_chunks`（源读）与 `write_chunks`（目标写），中间 8×256KB 有界通道做背压——目标写不动时源端自动暂停。
 
 ### FTP 会话日志
 

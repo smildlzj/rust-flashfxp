@@ -487,6 +487,10 @@
     "zh": "恢复待传",
     "en": "Resume Pending"
   },
+  "abort_current_transfer": {
+    "zh": "中止当前传输",
+    "en": "Abort Current Transfer"
+  },
   "cancel_waiting_transfers": {
     "zh": "取消等待任务",
     "en": "Cancel Waiting Transfers"

@@ -5540,7 +5540,7 @@ dependencies = [
 
 [[package]]
 name = "rust-flashfxp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5570,7 +5570,7 @@ dependencies = [
 
 [[package]]
 name = "rust-flashfxp-tauri"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "chrono",
  "fs2",

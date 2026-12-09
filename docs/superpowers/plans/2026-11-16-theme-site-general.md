@@ -31,6 +31,6 @@
 ### Task 3: 验证
 - [x] npm --prefix ui run build；cargo test --lib；cargo check --manifest-path src-tauri/Cargo.toml --no-default-features。
 - [ ] 浏览器截图检查：CDP/CUA 不可用，未完成。IPC 凭证取消测试与内存库保存回读已完成。
-- [x] 更新 HANDOFF，报告明确限制。
+- [x] 记录验收结果，报告明确限制。
 
 验证记录：前端 build 通过；5 项前端测试通过；Rust 13 passed / 15 ignored；根与 Tauri cargo check 通过。保留已有未提交工作，不提交。

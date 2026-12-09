@@ -83,7 +83,7 @@ fn track_task(window: &WebviewWindow, id: u64, db_id: i64) -> Result<(), String>
     Ok(())
 }
 
-/// 取消传输任务（等待中的任务在开始前生效）
+/// 取消等待中或正在传输的任务。
 #[tauri::command]
 fn transfer_cancel(window: WebviewWindow, id: u64) -> Result<bool, String> {
     let session = session(&window)?;

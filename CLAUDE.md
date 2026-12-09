@@ -6,7 +6,6 @@
 ## 项目概要
 
 - 复刻 Windows 经典 FTP 客户端 FlashFXP 的跨平台桌面应用（macOS），产品名 **Rust Flash Ftp**。支持 FTP/FTPS/SFTP、双栏浏览、断点续传、队列持久化、同步浏览、目录比较、SOCKS5/HTTP 代理、站点互传（内存流水线，非 FXP 协议）。UI 支持简体中文 / English（选项 → 语言）。
-- **`docs/plans/HANDOFF.md` 是权威交接文档**（本地，不入 git）：含功能完成状态、已知待办、每轮迭代记录与踩坑细节。做任何改动前先读它，改完后如影响功能状态需同步更新。
 
 ## 布局约束
 
@@ -28,7 +27,7 @@ npm --prefix ui run build                       # 前端构建
 - 远端 `172.21.86.30`（SFTP，站点 ID 1）**只允许操作 `/tmp/rustftp/*`**，测试自建自清，不留残留。
 - `~/.rust-flashfxp/flashfxp.db` 是用户真实数据，测试站点/代理自建自清，不得误删用户站点。
 - 队列恢复为**手动**（▶ 恢复待传），是刻意设计，防止遗留任务自动重放到其他站点，勿改回自动。
-- 无远端 git 仓库；分支为 master。
+- Git 分支为 `master`，远端名称为 `smildlzj`。
 
 ## 深入文档（按需阅读）
 
@@ -42,7 +41,6 @@ npm --prefix ui run build                       # 前端构建
 | 测试规范、本地测试服务器、UI 自动化驱动 | `docs/testing.md` |
 | 数据存储与配置文件 | `docs/configuration.md` |
 | 怎么编写 / 维护本项目文档 | `docs/writing-guide.md` |
-| 交接状态、待办、迭代记录 | `docs/plans/HANDOFF.md`（本地，不入库） |
 
 ## 其他
 
