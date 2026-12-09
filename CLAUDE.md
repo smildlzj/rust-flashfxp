@@ -16,7 +16,7 @@
 ## 构建与测试
 
 ```bash
-env -u NODE_OPTIONS npx --prefix ui tauri dev   # 开发运行；必须摘掉 NODE_OPTIONS（WorkBuddy shim 破坏 Vite 启动）
+npx --prefix ui tauri dev                       # 开发运行
 cargo check --no-default-features               # Rust 检查；与 dev 构建保持同 flag
 cargo test --lib                                # Rust 单测；集成测试与本地测试服务器见 docs/testing.md
 npm --prefix ui run build                       # 前端构建
@@ -24,10 +24,9 @@ npm --prefix ui run build                       # 前端构建
 
 ## 协作约束
 
-- 远端 `172.21.86.30`（SFTP，站点 ID 1）**只允许操作 `/tmp/rustftp/*`**，测试自建自清，不留残留。
-- `~/.rust-flashfxp/flashfxp.db` 是用户真实数据，测试站点/代理自建自清，不得误删用户站点。
+- 测试使用隔离数据库和临时目录，不读取或修改开发者的实际站点、凭证及远程文件。
+- 仓库文档不得包含私有信息，具体规范见 `docs/writing-guide.md`。
 - 队列恢复为**手动**（▶ 恢复待传），是刻意设计，防止遗留任务自动重放到其他站点，勿改回自动。
-- Git 分支为 `master`，远端名称为 `smildlzj`。
 
 ## 深入文档（按需阅读）
 

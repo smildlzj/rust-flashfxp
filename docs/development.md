@@ -45,10 +45,10 @@ python3 -m venv .venv-dmg
 
 ```bash
 # 开发运行（前端 HMR + Rust watch 自动重编译）
-env -u NODE_OPTIONS npx --prefix ui tauri dev
+npx --prefix ui tauri dev
 ```
 
-- **必须 `env -u NODE_OPTIONS`**：WorkBuddy 的 node-safe-delete shim 会拦截 Vite 清理 `.vite/deps_temp_*`，导致 dev 启动失败。
+- 若 `NODE_OPTIONS` 注入的外部脚本影响 Vite 启动，可用 `env -u NODE_OPTIONS npx --prefix ui tauri dev` 排除环境干扰。
 - **改 `src/` 核心库后必须 `touch src-tauri/src/lib.rs`** 触发重编译（tauri dev 只 watch src-tauri）。
 - **pkill 二进制会连带退出整个 tauri dev**（cargo run 退出）；改 src-tauri 自动重启。
 

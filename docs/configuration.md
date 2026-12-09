@@ -10,7 +10,7 @@
 
 rusqlite 数据库，表：`sites` / `groups` / `proxies` / `queue_items` / `app_config` / `bookmarks` / `highlight_rules`。站点与代理密码以 AES-256-GCM 固定密钥加密落库（`src/store/crypto.rs`）。
 
-> ⚠️ 这是用户真实站点数据（含密码）。测试站点/代理自建自清，不得误删用户站点（见 CLAUDE.md 协作约束）。
+数据库可能包含使用者的站点凭证，不应提交到仓库。测试使用隔离数据库。
 
 队列任务持久化于 `queue_items`。桌面版每行保存窗口会话 `owner` 和不含密码的 `site_key`（站点 ID、协议、主机、端口、用户名、ACCT）；恢复仅认领已退出实例且目标身份匹配的任务，仍须点击“恢复待传”。待恢复为 `pending`，已提交为 `queued`；两者均可在进程退出后恢复，已提交任务不能重复提交，状态更新和清理限当前实例。
 
