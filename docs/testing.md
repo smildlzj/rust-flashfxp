@@ -7,7 +7,7 @@
 ## Rust 测试
 
 ```bash
-cargo test --lib                  # 单元测试（list_parse 解析器 / store 存储，约 10 个）
+cargo test --lib                  # 单元测试（list_parse 解析器 / store 存储 / 代理握手等，默认不跑集成测试）
 cargo test --lib -- --ignored     # 集成测试（需先起本地测试服务器，见下）
 cargo test --lib <测试名>          # 单跑一个测试；被 #[ignore] 的加 -- --ignored
 ```
@@ -28,8 +28,10 @@ cargo test --lib <测试名>          # 单跑一个测试；被 #[ignore] 的�
 ```bash
 python3 -m pyftpdlib -p 2121 -d /tmp/ftproot -u test -P test -w   # FTP
 python3 /tmp/sftp_server.py                                       # SFTP stub
-python3 /tmp/mini_proxy.py                                        # SOCKS5:1080 + HTTP:8080
+python3 /tmp/mini_proxy.py                                        # SOCKS5:1080 + HTTP:8080，账号/密码 test/test
 ```
+
+代理集成测试同时需要 FTP/SFTP 服务器与 `mini_proxy.py`：`src/session/ftp.rs` 的 `proxy_socks5_connect`、`proxy_socks5_connect_auth`、`proxy_http_connect` 覆盖无鉴权 / 账号密码鉴权的 SOCKS5、HTTP CONNECT，并验证列目录与下载的数据连接同样经代理建立；`src/session/sftp.rs` 的 `sftp_connect_via_socks5_proxy` 覆盖经代理建立 SSH 连接、列目录与下载。集成测试依赖 `/tmp/ftproot` 下的夹具：`hello.txt`（内容 `hello`）、`中文名字.txt`、`big.bin`（512KB）、`sub/nested.txt`（内容 `nested`）。集成测试需串行执行（`--test-threads=1`），否则多个用例会同时挤占同一个本地服务器。
 
 ## 前端测试
 

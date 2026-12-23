@@ -22,12 +22,7 @@ pub enum RemoteSession {
 impl RemoteSession {
     pub async fn open(site: &Site, proxy: Option<&Proxy>) -> Result<Self, String> {
         match site.protocol.as_str() {
-            "sftp" => {
-                if proxy.is_some() {
-                    return Err(crate::localized!("SFTP 暂不支持经代理连接", "SFTP connections through a proxy are not supported yet"));
-                }
-                Ok(Self::Sftp(SftpBackend::connect(site).await?))
-            }
+            "sftp" => Ok(Self::Sftp(SftpBackend::connect(site, proxy).await?)),
             _ => Ok(Self::Ftp(FtpSession::connect(site, proxy).await?)),
         }
     }

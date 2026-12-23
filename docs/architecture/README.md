@@ -15,7 +15,7 @@
 ## 当前已确认约束
 
 - 核心库 `src/`（crate `flashfxp_lib`）与 UI 框架解耦：更换 UI 层不得要求改动核心库。
-- 远端会话统一走 `RemoteSession` 枚举：FTP/FTPS 走 `FtpSession`，SFTP 走 `SftpBackend`（密码认证，不走代理）。
+- 远端会话统一走 `RemoteSession` 枚举：FTP/FTPS 走 `FtpSession`，SFTP 走 `SftpBackend`（密码认证）。FTP、显式 FTPS、SFTP 的控制连接与数据连接均可经 SOCKS5/HTTP 代理建立；隐式 FTPS 暂不支持代理。
 - GBK 编码文件名必须走自建 PASV 原始字节数据通道；`list()` 返回 UTF-8 lossy，不可用于 GBK。
 - 站点互传是内存流水线（8×256KB 有界通道背压），不入持久化队列，非 FXP 协议。
 - UI 仅中文；无远端 git 仓库，分支 master。

@@ -1,4 +1,7 @@
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::mpsc::Sender;
 
 use async_std::io::{ReadExt, WriteExt};
@@ -42,6 +45,7 @@ pub struct FtpSession {
     mlsd_supported: Option<bool>,
     control_host: String,
     timezone_offset_minutes: Option<i32>,
+    proxy: Option<Proxy>,
 }
 
 impl FtpConn {
@@ -175,7 +179,7 @@ impl FtpConn {
 
     /// 原始字节目录列表（明文连接）：PASV → 自建数据连接 → LIST/MLSD → 读原始字节。
     /// 保证 GBK 等非 UTF-8 文件名不丢失字节。
-    async fn raw_lines(&mut self, control_host: &str, path: Option<&str>, mlsd: bool) -> Result<Vec<u8>, String> {
+    async fn raw_lines(&mut self, control_host: &str, proxy: Option<&Proxy>, path: Option<&str>, mlsd: bool) -> Result<Vec<u8>, String> {
         let resp = arm2!(self, f => {
             f.custom_command("PASV", &[Status::PassiveMode])
                 .await
@@ -184,9 +188,12 @@ impl FtpConn {
         let body = String::from_utf8_lossy(&resp.body).to_string();
         let (ip, port) = parse_pasv(&body).ok_or_else(|| crate::localized!("解析被动模式地址失败: {body}", "Failed to parse passive mode address: {body}"))?;
         let connect_ip = pick_data_ip(&ip, control_host);
-        let mut data = async_std::net::TcpStream::connect((connect_ip.as_str(), port))
-            .await
-            .map_err(|e| crate::localized!("建立数据连接失败: {e}", "Failed to establish data connection: {e}"))?;
+        let mut data = match proxy {
+            Some(p) => dial_via_proxy(p, &connect_ip, port).await?,
+            None => async_std::net::TcpStream::connect((connect_ip.as_str(), port))
+                .await
+                .map_err(|e| crate::localized!("建立数据连接失败: {e}", "Failed to establish data connection: {e}"))?,
+        };
         let cmd = match (mlsd, path) {
             (true, Some(p)) => format!("MLSD {p}"),
             (true, None) => "MLSD".to_string(),
@@ -332,13 +339,32 @@ fn tls_domain(site: &Site) -> String {
     }
 }
 
+/// PASV 数据连接同样经代理建立（builder 要求 'static，故克隆代理配置）
+fn proxy_passive_stream_builder(
+    proxy: &Proxy,
+) -> impl Fn(SocketAddr) -> Pin<Box<dyn Future<Output = Result<async_std::net::TcpStream, suppaftp::FtpError>> + Send + Sync>>
+       + Send
+       + Sync
+       + 'static {
+    let proxy = proxy.clone();
+    move |addr: SocketAddr| {
+        let proxy = proxy.clone();
+        Box::pin(async move {
+            dial_via_proxy(&proxy, &addr.ip().to_string(), addr.port())
+                .await
+                .map_err(|e| suppaftp::FtpError::ConnectionError(std::io::Error::new(std::io::ErrorKind::Other, e)))
+        })
+    }
+}
+
 async fn dial_plain(site: &Site, proxy: Option<&Proxy>) -> Result<AsyncFtpStream, String> {
     match proxy {
         Some(p) => {
             let stream = dial_via_proxy(p, &site.host, site.port).await?;
-            AsyncFtpStream::connect_with_stream(stream)
+            let ftp = AsyncFtpStream::connect_with_stream(stream)
                 .await
-                .map_err(|e| crate::localized!("经代理连接失败: {e}", "Connection through proxy failed: {e}"))
+                .map_err(|e| crate::localized!("经代理连接失败: {e}", "Connection through proxy failed: {e}"))?;
+            Ok(ftp.passive_stream_builder(proxy_passive_stream_builder(p)))
         }
         None => AsyncFtpStream::connect((site.host.as_str(), site.port))
             .await
@@ -354,9 +380,10 @@ async fn dial_typed(
     match proxy {
         Some(p) => {
             let stream = dial_via_proxy(p, &site.host, site.port).await?;
-            suppaftp::ImplAsyncFtpStream::connect_with_stream(stream)
+            let ftp = suppaftp::ImplAsyncFtpStream::connect_with_stream(stream)
                 .await
-                .map_err(|e| crate::localized!("经代理连接失败: {e}", "Connection through proxy failed: {e}"))
+                .map_err(|e| crate::localized!("经代理连接失败: {e}", "Connection through proxy failed: {e}"))?;
+            Ok(ftp.passive_stream_builder(proxy_passive_stream_builder(p)))
         }
         None => suppaftp::ImplAsyncFtpStream::connect((site.host.as_str(), site.port))
             .await
@@ -453,6 +480,7 @@ impl FtpSession {
             mlsd_supported: None,
             control_host: site.host.clone(),
             timezone_offset_minutes: site.timezone_offset_minutes,
+            proxy: proxy.cloned(),
         })
     }
 
@@ -494,7 +522,7 @@ impl FtpSession {
             }
         };
         let raw: Vec<u8> = match &self.conn {
-            FtpConn::Plain(_) => self.conn.raw_lines(&self.control_host.clone(), None, mlsd).await?,
+            FtpConn::Plain(_) => self.conn.raw_lines(&self.control_host.clone(), self.proxy.as_ref(), None, mlsd).await?,
             FtpConn::Tls(_) => self.conn.string_lines(None, mlsd).await?.join("\n").into_bytes(),
         };
         let entries = crate::session::list_parse::parse_dir_listing_with_timezone(
@@ -1224,6 +1252,32 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "需要本地 pyftpdlib 服务器 + mini_proxy SOCKS5 (1080, 账号/密码均为 test)"]
+    async fn proxy_socks5_connect_auth() {
+        let proxy = crate::store::Proxy {
+            id: 0,
+            name: "测试SOCKS5鉴权".into(),
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some("test".into()),
+            password: Some("test".into()),
+        };
+        let mut s = FtpSession::connect(&test_site(), Some(&proxy))
+            .await
+            .expect("经带鉴权的 SOCKS5 代理连接失败");
+        let entries = s.list("/").await.expect("代理列表失败");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        let (event_tx, _rx) = mpsc::channel::<UiEvent>();
+        let local = std::env::temp_dir().join("fxp_proxy_test.txt");
+        let _ = std::fs::remove_file(&local);
+        s.download_file("/hello.txt", &local, 99, 6, 0, &event_tx)
+            .await
+            .expect("代理下载失败");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "hello\n");
+    }
+
+    #[tokio::test]
     #[ignore = "需要本地 pyftpdlib 服务器 + mini_proxy HTTP CONNECT (8080)"]
     async fn proxy_http_connect() {
         let proxy = crate::store::Proxy {
@@ -1256,18 +1310,19 @@ mod tests {
 
         let mut saw_connected = false;
         let mut saw_list = false;
-        for _ in 0..20 {
+        // 登录过程中的每条 FTP 命令都会产生 FtpLog 事件，按超时而非事件数等待列表
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !saw_list {
             match event_rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(UiEvent::Connected) => saw_connected = true,
                 Ok(UiEvent::RemoteList { path, entries }) => {
                     assert_eq!(path, "/");
                     assert!(entries.iter().any(|e| e.name == "hello.txt"));
                     saw_list = true;
-                    break;
                 }
                 Ok(UiEvent::Notify { text, .. }) => panic!("通知: {text}"),
                 Ok(_) => {}
-                Err(_) => panic!("等待连接事件超时"),
+                Err(_) => {}
             }
         }
         assert!(saw_connected && saw_list);

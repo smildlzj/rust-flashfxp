@@ -9,7 +9,8 @@ use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::bus::{Entry, UiEvent};
-use crate::store::Site;
+use crate::session::proxy::dial_via_proxy;
+use crate::store::{Proxy, Site};
 
 /// 0o755 + is_dir → "drwxr-xr-x"
 fn format_mode_u32(bits: u32, is_dir: bool) -> String {
@@ -45,12 +46,24 @@ pub struct SftpBackend {
 }
 
 impl SftpBackend {
-    pub async fn connect(site: &Site) -> Result<Self, String> {
-        let config = client::Config::default();
-        let mut handle =
-            client::connect(Arc::new(config), (site.host.as_str(), site.port), ClientHandler)
-                .await
-                .map_err(|e| crate::localized!("连接失败: {e}", "Connection failed: {e}"))?;
+    pub async fn connect(site: &Site, proxy: Option<&Proxy>) -> Result<Self, String> {
+        let config = Arc::new(client::Config::default());
+        let connect_err = |e: russh::Error| crate::localized!("连接失败: {e}", "Connection failed: {e}");
+        let mut handle = match proxy {
+            Some(p) => {
+                // russh 基于 tokio IO trait；代理隧道（async-std）需先转为标准 socket 再交给 tokio
+                let stream = dial_via_proxy(p, &site.host, site.port).await?;
+                let std_stream = std::net::TcpStream::try_from(stream)
+                    .map_err(|e| crate::localized!("经代理连接失败: {e}", "Connection through proxy failed: {e}"))?;
+                std_stream
+                    .set_nonblocking(true)
+                    .map_err(|e| crate::localized!("经代理连接失败: {e}", "Connection through proxy failed: {e}"))?;
+                let stream = tokio::net::TcpStream::from_std(std_stream)
+                    .map_err(|e| crate::localized!("经代理连接失败: {e}", "Connection through proxy failed: {e}"))?;
+                client::connect_stream(config, stream, ClientHandler).await.map_err(connect_err)?
+            }
+            None => client::connect(config, (site.host.as_str(), site.port), ClientHandler).await.map_err(connect_err)?,
+        };
         let user = site.username.as_deref().unwrap_or("anonymous");
         let pass = site.password.as_deref().unwrap_or("");
         let authed = handle
@@ -401,7 +414,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要本地 paramiko SFTP 服务器 (端口 2222)"]
     async fn sftp_connect_list_pwd() {
-        let mut s = SftpBackend::connect(&sftp_site()).await.expect("SFTP 连接失败");
+        let mut s = SftpBackend::connect(&sftp_site(), None).await.expect("SFTP 连接失败");
         let cwd = s.pwd().await.unwrap();
         assert!(!cwd.is_empty());
         let entries = s.list(".").await.expect("SFTP 列目录失败");
@@ -411,10 +424,37 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "需要本地 SFTP 服务器 (端口 2222) + mini_proxy SOCKS5 (1080, 账号/密码 test/test)"]
+    async fn sftp_connect_via_socks5_proxy() {
+        let proxy = crate::store::Proxy {
+            id: 0,
+            name: "测试SOCKS5".into(),
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some("test".into()),
+            password: Some("test".into()),
+        };
+        let mut s = SftpBackend::connect(&sftp_site(), Some(&proxy))
+            .await
+            .expect("经 SOCKS5 代理连接 SFTP 失败");
+        let entries = s.list(".").await.expect("经代理 SFTP 列目录失败");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        let (event_tx, _rx) = mpsc::channel::<UiEvent>();
+        let local = std::env::temp_dir().join("fxp_sftp_proxy_test.txt");
+        let _ = std::fs::remove_file(&local);
+        let size = s.size("/hello.txt").await.unwrap();
+        s.download_file("/hello.txt", &local, 1, size, 0, &event_tx)
+            .await
+            .expect("经代理 SFTP 下载失败");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "hello\n");
+    }
+
+    #[tokio::test]
     #[ignore = "需要本地 paramiko SFTP 服务器 (端口 2222)"]
     async fn sftp_transfer_roundtrip() {
         let (event_tx, _rx) = mpsc::channel::<UiEvent>();
-        let mut s = SftpBackend::connect(&sftp_site()).await.expect("SFTP 连接失败");
+        let mut s = SftpBackend::connect(&sftp_site(), None).await.expect("SFTP 连接失败");
         // 下载
         let local = std::env::temp_dir().join("fxp_sftp_dl.txt");
         let _ = std::fs::remove_file(&local);
@@ -442,7 +482,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要本地 paramiko SFTP 服务器 (端口 2222)"]
     async fn sftp_mkdir_rename_delete() {
-        let mut s = SftpBackend::connect(&sftp_site()).await.expect("SFTP 连接失败");
+        let mut s = SftpBackend::connect(&sftp_site(), None).await.expect("SFTP 连接失败");
         s.mkdir("/新建目录").await.unwrap();
         s.rename("/新建目录", "/改名目录").await.unwrap();
         let entries = s.list("/").await.unwrap();

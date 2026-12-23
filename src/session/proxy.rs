@@ -78,13 +78,23 @@ async fn socks5_handshake(
         }
         other => return Err(crate::localized!("代理要求不支持的认证方式: {other}", "Proxy requires an unsupported authentication method: {other}")),
     }
-    // CONNECT 请求（域名形式，远端 DNS）
+    // CONNECT 请求：IP 字面量按地址类型发送，域名走远端 DNS
     let host_bytes = target_host.as_bytes();
     if host_bytes.is_empty() || host_bytes.len() > 255 {
         return Err(crate::localized!("目标主机名非法", "Invalid destination hostname"));
     }
-    let mut req = vec![0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8];
-    req.extend_from_slice(host_bytes);
+    let mut req = vec![0x05, 0x01, 0x00];
+    if let Ok(v4) = target_host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = target_host.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&v6.octets());
+    } else {
+        req.push(0x03);
+        req.push(host_bytes.len() as u8);
+        req.extend_from_slice(host_bytes);
+    }
     req.extend_from_slice(&target_port.to_be_bytes());
     stream
         .write_all(&req)

@@ -65,6 +65,8 @@
 
 `UiCmd::Connect` → tokio::spawn `run_session` + `run_transfers` 两 worker → `RemoteSession::open` 按 `site` 协议分派后端 → 初始目录取 `site.remote_path`，不可用回退服务器默认目录（pwd）→ `UiEvent::RemoteList`。
 
+站点配置了代理时，连接先经 `proxy.rs` 的 `dial_via_proxy`（SOCKS5 / HTTP CONNECT）建立到目标的隧道：FTP/FTPS 的控制连接与 PASV 数据连接、SFTP 的 SSH 连接均经代理；域名目标由代理解析，IP 字面量按地址类型发送。隐式 FTPS 暂不支持代理。
+
 ### 队列传输
 
 `UiCmd::Enqueue` → `run_transfers` 逐任务懒建独立连接 → `exec_task`（单文件或目录递归 walk：先建全部目录再传文件）→ `TransferStarted/Progress/Finished`。`cancellable` 用 `watch` 唤醒与 `tokio::select!` 监听任务取消，覆盖连接、远程枚举与数据读写；取消或失败均丢弃传输连接，下个任务重连。取消不删除已传输的部分文件。

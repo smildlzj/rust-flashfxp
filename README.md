@@ -104,7 +104,7 @@ This checklist follows the categories in the [official FlashFXP feature list](ht
 - [x] Active/passive FTP modes; active-mode compatibility through proxies is not fully validated.
 - [x] Independent site profiles and initial local/remote directories.
 - [x] Normal, anonymous, and prompted-password login; FTP ACCT authentication.
-- [x] SOCKS5 and HTTP CONNECT proxies with proxy management.
+- [x] SOCKS5 and HTTP CONNECT proxies with proxy management (implicit FTPS cannot connect through a proxy yet).
 - [ ] SOCKS4, FTP-specific proxies, global proxy settings, and comprehensive firewall configuration.
 - [ ] SFTP private-key authentication, key management, and Pageant integration.
 - [ ] FTPS client X.509 certificate management and Windows certificate store integration.
