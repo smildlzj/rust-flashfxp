@@ -58,6 +58,26 @@ pub async fn with_ftp_log<T>(
 
 struct ControlLogger;
 
+/// 服务器回复可能回显 GBK 文件名（如 257 "/目录"）：与目录列表的判定一致，严格 UTF-8 失败时按 GBK 解码
+fn decode_reply(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => encoding_rs::GBK.decode(bytes).0.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_reply;
+
+    #[test]
+    fn reply_echoing_gbk_path_is_decoded_not_mojibake() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("257 \"/mixed/项目名\"\r\n");
+        assert_eq!(decode_reply(&gbk), "257 \"/mixed/项目名\"\r\n");
+        assert_eq!(decode_reply(b"250 Directory successfully changed.\r\n"), "250 Directory successfully changed.\r\n");
+    }
+}
+
 impl Log for ControlLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.level() == Level::Trace && metadata.target() == "suppaftp::async_ftp"
@@ -90,7 +110,7 @@ impl Log for ControlLogger {
                     if context.skip_duplicate.replace(false) {
                         return;
                     }
-                    let text = String::from_utf8_lossy(&bytes)
+                    let text = decode_reply(&bytes)
                         .trim_end_matches(['\r', '\n'])
                         .to_owned();
                     UiEvent::FtpLog {

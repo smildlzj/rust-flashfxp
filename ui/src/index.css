@@ -448,6 +448,11 @@ input, textarea, [data-user-select="text"], .fx-select-text { -webkit-user-selec
   cursor: default;
 }
 .fx-list th.fx-th-right { text-align: right; }
+.fx-col-resizer {
+  position: absolute; top: 0; right: 0; width: 7px; height: 100%;
+  cursor: col-resize; user-select: none; touch-action: none;
+}
+.fx-col-resizer:hover, .fx-col-resizer:active { background: color-mix(in oklch, var(--ring) 35%, transparent); }
 .fx-list th.fx-sorted::after {
   content: ""; display: inline-block; margin-left: 6px; vertical-align: middle;
   border-left: 4px solid transparent; border-right: 4px solid transparent; border-bottom: 5px solid var(--muted-foreground);

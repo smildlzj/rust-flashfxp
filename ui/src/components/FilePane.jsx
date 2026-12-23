@@ -1,8 +1,16 @@
-import { t, getLocale, formatNumber } from '../i18n.js'
-import React, { useRef } from 'react'
+import { t, formatNumber } from '../i18n.js'
+import React, { useRef, useState } from 'react'
 import { highlightColor } from '../highlights.js'
 import { Ico } from '../winicons.jsx'
 import { humanSize, fmtTime } from '../api.js'
+
+// 固定列默认宽度按最长的实际格式预留：大小 "1023.99 MB"、时间含秒 19 个字符、属性 10 位权限
+const DEFAULT_COL_WIDTHS = { size: 100, time: 156, attrs: 96 }
+const colStorageKey = (pane) => `fx.colwidths.${pane}`
+const loadColWidths = (pane) => {
+  try { return { ...DEFAULT_COL_WIDTHS, ...JSON.parse(localStorage.getItem(colStorageKey(pane)) || '{}') } }
+  catch { return { ...DEFAULT_COL_WIDTHS } }
+}
 
 export function fileIcon(entry) {
   if (entry.isDir) return 'folder'
@@ -25,6 +33,9 @@ export default function FilePane({
 }) {
   const pointerDrag = useRef(null)
   const suppressClick = useRef(false)
+  const [colWidths, setColWidths] = useState(() => loadColWidths(pane))
+  const colResize = useRef(null)
+  const suppressSort = useRef(false)
   const files = entries.filter(e => !e.isDir).length
   const dirs = entries.filter(e => e.isDir).length
   const total = entries.reduce((s, e) => s + (e.size || 0), 0)
@@ -73,9 +84,52 @@ export default function FilePane({
     ])
   }
 
+  // 列宽拖拽：手柄捕获指针，拖动中实时改宽；松开时持久化；双击恢复默认
+  const startColResize = (key) => (ev) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const th = ev.currentTarget.closest('th')
+    colResize.current = { key, x: ev.clientX, width: th.getBoundingClientRect().width, moved: false }
+    ev.currentTarget.setPointerCapture(ev.pointerId)
+  }
+  const onColResizeMove = (ev) => {
+    const drag = colResize.current
+    if (!drag) return
+    const dx = ev.clientX - drag.x
+    if (Math.abs(dx) > 2) drag.moved = true
+    setColWidths(prev => ({ ...prev, [drag.key]: Math.max(40, Math.round(drag.width + dx)) }))
+  }
+  const onColResizeUp = (ev) => {
+    const drag = colResize.current
+    if (!drag) return
+    if (drag.moved) suppressSort.current = true
+    colResize.current = null
+    ev.currentTarget.releasePointerCapture?.(ev.pointerId)
+    setColWidths(prev => {
+      try { localStorage.setItem(colStorageKey(pane), JSON.stringify(prev)) } catch {}
+      return prev
+    })
+  }
+  const resetColWidth = (key) => (ev) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    setColWidths(prev => {
+      const next = { ...prev, [key]: DEFAULT_COL_WIDTHS[key] }
+      try { localStorage.setItem(colStorageKey(pane), JSON.stringify(next)) } catch {}
+      return next
+    })
+  }
+  const resizer = (key) => (
+    <span className="fx-col-resizer" onPointerDown={startColResize(key)} onPointerMove={onColResizeMove}
+      onPointerUp={onColResizeUp} onDoubleClick={resetColWidth(key)} />
+  )
+
   const th = (key, label, cls = '') => (
     <th className={`${cls} ${sort?.key === key ? 'fx-sorted' : ''} ${sort?.key === key && sort?.desc ? 'desc' : ''}`}
-        onClick={() => onAction(`sort-${key}`)}>{label}</th>
+        onClick={() => {
+          if (suppressSort.current) { suppressSort.current = false; return }
+          onAction(`sort-${key}`)
+        }}>{label}{key !== 'name' && resizer(key)}</th>
   )
 
   return (
@@ -93,16 +147,16 @@ export default function FilePane({
         <table className="fx-list listview">
           <colgroup>
             <col />
-            <col style={{ width: isLocal ? 66 : 62 }} />
-            <col style={{ width: getLocale() === 'en' ? 175 : isLocal ? 138 : 132 }} />
-            {!isLocal && <col style={{ width: 84 }} />}
+            <col style={{ width: colWidths.size }} />
+            <col style={{ width: colWidths.time }} />
+            {!isLocal && <col style={{ width: colWidths.attrs }} />}
           </colgroup>
           <thead>
             <tr>
               {th('name', t("name"))}
               {th('size', t("size"), 'fx-th-right')}
               {th('time', t("modified"))}
-              {!isLocal && <th>{t("attributes")}</th>}
+              {!isLocal && <th className="fx-th-attrs">{t("attributes")}{resizer('attrs')}</th>}
             </tr>
           </thead>
           <tbody>

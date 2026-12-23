@@ -65,7 +65,7 @@ npm --prefix ui run test            # 前端测试（ui/tests/）
 ## 常见问题
 
 - **React StrictMode**：`useState` 初始化器引用组件内后定义的 const = TDZ 崩溃白屏（本项目踩过 3 次）；事件回调注册于首次渲染 → 读状态必须走 ref；`setupListener` 必须幂等（Promise 缓存），否则事件被处理两遍。
-- suppaftp 6 async 是 async-std 系：TLS/明文跨变体逻辑用 `arm2!` 宏双实例化；`list()` 返回 UTF-8 lossy，GBK 文件名必须走自建 PASV 原始字节通道。
+- suppaftp 6 async 是 async-std 系：TLS/明文跨变体逻辑用 `arm2!` 宏双实例化；`list()` 返回 UTF-8 lossy，GBK 文件名必须走自建 PASV 原始字节通道，命令里的路径也要经 `raw_command` 按服务器编码发送。
 - rustls 多 provider 共存 panic → 启动时 `ring::default_provider().install_default()`（幂等，在 tls.rs make_connector）。
 - Tauri 2：事件 listen 需 `capabilities/default.json` 含 `core:default`；系统拖入文件走 `tauri://drag-drop` 事件。
 - 前后端字段名兼容：Rust `Entry.is_dir` ↔ 前端 `isDir`，在 `api.js` 的 `normalizeEntries()` 做双字段兼容。

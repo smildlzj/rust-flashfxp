@@ -18,16 +18,73 @@ use crate::session::RemoteSession;
 use crate::store::{Proxy, Site};
 
 /// 明文 / TLS 控制连接统一封装（两种变体的流类型不同，用枚举 + 宏在每个变体内实例化逻辑）
-pub enum FtpConn {
+pub struct FtpConn {
+    stream: FtpStream,
+    path_encoding: PathEncoding,
+}
+
+enum FtpStream {
     Plain(AsyncFtpStream),
     Tls(suppaftp::AsyncRustlsFtpStream),
 }
 
+/// 命令中路径的编码：服务器文件名不是 UTF-8 时（如 GBK 站点），列目录按该编码解码，
+/// CWD/RETR/DELE 等命令里的路径也必须用同一编码发出；suppaftp 只能发 UTF-8，因此走原始字节命令。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PathEncoding {
+    Utf8,
+    Legacy(&'static encoding_rs::Encoding),
+    /// auto 模式尚未判定：先按 UTF-8 发送，中文路径失败时按 GBK 重试
+    Auto,
+}
+
+impl PathEncoding {
+    fn for_site(encoding: &str) -> Self {
+        match encoding {
+            "gbk" => Self::Legacy(encoding_rs::GBK),
+            "big5" => Self::Legacy(encoding_rs::BIG5),
+            "shift_jis" => Self::Legacy(encoding_rs::SHIFT_JIS),
+            _ => Self::Auto,
+        }
+    }
+
+    /// 列表含非 ASCII 字节时才能判定：能按 UTF-8 严格解码即视为 UTF-8 站点，否则按 GBK。
+    /// 纯 ASCII 列表两种编码都说得通，不做结论。
+    fn from_listing(raw: &[u8]) -> Option<Self> {
+        if raw.is_ascii() {
+            return None;
+        }
+        Some(if std::str::from_utf8(raw).is_ok() {
+            Self::Utf8
+        } else {
+            Self::Legacy(encoding_rs::GBK)
+        })
+    }
+
+    fn is_auto(self) -> bool {
+        matches!(self, Self::Auto { .. })
+    }
+
+    fn decode(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Legacy(enc) => enc.decode(bytes).0.into_owned(),
+            _ => String::from_utf8_lossy(bytes).into_owned(),
+        }
+    }
+
+    fn encode(self, path: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 | Self::Auto => path.as_bytes().to_vec(),
+            Self::Legacy(enc) => enc.encode(path).0.into_owned(),
+        }
+    }
+}
+
 macro_rules! arm2 {
     ($self:ident, $f:ident => $body:block) => {
-        match &mut *$self {
-            Self::Plain($f) => $body,
-            Self::Tls($f) => $body,
+        match &mut $self.stream {
+            FtpStream::Plain($f) => $body,
+            FtpStream::Tls($f) => $body,
         }
     };
 }
@@ -36,6 +93,67 @@ macro_rules! fwd {
     ($self:ident . $m:ident($($a:expr),*)) => {
         arm2!($self, f => { f.$m($($a),*).await })
     };
+}
+
+/// 明文连接的原始字节命令（路径按服务器编码发送）。补一条与 suppaftp 同格式的控制通道日志，
+/// 让会话日志里仍能看到该命令；响应仍由 suppaftp 读取，因此回复日志不受影响。
+async fn raw_command(
+    f: &mut AsyncFtpStream,
+    verb: &str,
+    arg: Option<(&[u8], &str)>,
+    expected: &[Status],
+) -> Result<suppaftp::types::Response, String> {
+    let mut line = verb.as_bytes().to_vec();
+    match arg {
+        Some((bytes, display)) => {
+            line.push(b' ');
+            line.extend_from_slice(bytes);
+            log::trace!(target: "suppaftp::async_ftp", "CC OUT: {verb} {display}");
+        }
+        None => log::trace!(target: "suppaftp::async_ftp", "CC OUT: {verb}"),
+    }
+    line.extend_from_slice(b"\r\n");
+    f.get_ref()
+        .write_all(&line)
+        .await
+        .map_err(|e| crate::localized!("发送 {verb} 命令失败: {e}", "Failed to send {verb} command: {e}"))?;
+    f.read_response_in(expected)
+        .await
+        .map_err(|e| crate::localized!("{verb} 失败: {e}", "{verb} failed: {e}"))
+}
+
+/// PASV → 数据连接（经代理时同样走代理）
+async fn open_data_connection(
+    f: &mut AsyncFtpStream,
+    control_host: &str,
+    proxy: Option<&Proxy>,
+) -> Result<async_std::net::TcpStream, String> {
+    let resp = f
+        .custom_command("PASV", &[Status::PassiveMode])
+        .await
+        .map_err(|e| crate::localized!("进入被动模式失败: {e}", "Failed to enter passive mode: {e}"))?;
+    let body = String::from_utf8_lossy(&resp.body).to_string();
+    let (ip, port) = parse_pasv(&body)
+        .ok_or_else(|| crate::localized!("解析被动模式地址失败: {body}", "Failed to parse passive mode address: {body}"))?;
+    let connect_ip = pick_data_ip(&ip, control_host);
+    match proxy {
+        Some(p) => dial_via_proxy(p, &connect_ip, port).await,
+        None => async_std::net::TcpStream::connect((connect_ip.as_str(), port))
+            .await
+            .map_err(|e| crate::localized!("建立数据连接失败: {e}", "Failed to establish data connection: {e}")),
+    }
+}
+
+/// 数据连接结束后的收尾响应（226/250/426）
+async fn finish_data_command(f: &mut AsyncFtpStream, what: &str) -> Result<(), String> {
+    f.read_response_in(&[
+        Status::ClosingDataConnection,
+        Status::RequestedFileActionOk,
+        Status::Closing,
+    ])
+    .await
+    .map(|_| ())
+    .map_err(|e| crate::localized!("{what}收尾失败: {e}", "Failed to finish {what}: {e}"))
 }
 
 /// 会话：连接 + 解码器 + MLSD 支持缓存
@@ -51,7 +169,7 @@ pub struct FtpSession {
 impl FtpConn {
     pub async fn open(site: &Site, proxy: Option<&Proxy>) -> Result<Self, String> {
         let host = site.host.as_str();
-        let mut conn = match site.protocol.as_str() {
+        let stream = match site.protocol.as_str() {
             "sftp" => return Err(crate::localized!("SFTP 由独立后端处理", "SFTP is handled by a separate backend")),
             "ftps_implicit" => {
                 if proxy.is_some() {
@@ -66,7 +184,7 @@ impl FtpConn {
                     )
                     .await
                     .map_err(|e| crate::localized!("连接失败: {e}", "Connection failed: {e}"))?;
-                Self::Tls(ftp)
+                FtpStream::Tls(ftp)
             }
             "ftps_explicit" => {
                 // 显式 TLS：先以目标 TLS 类型建立明文连接，再 AUTH TLS 升级
@@ -76,9 +194,13 @@ impl FtpConn {
                     .into_secure(connector, &tls_domain(site))
                     .await
                     .map_err(|e| crate::localized!("TLS 协商失败: {e}", "TLS negotiation failed: {e}"))?;
-                Self::Tls(ftp)
+                FtpStream::Tls(ftp)
             }
-            _ => Self::Plain(dial_plain(site, proxy).await?),
+            _ => FtpStream::Plain(dial_plain(site, proxy).await?),
+        };
+        let mut conn = Self {
+            stream,
+            path_encoding: PathEncoding::for_site(&site.encoding),
         };
         conn.login_and_setup(site).await?;
         Ok(conn)
@@ -123,31 +245,143 @@ impl FtpConn {
         })
     }
 
-    async fn cwd(&mut self, path: &str) -> Result<(), String> {
-        fwd!(self.cwd(path)).map_err(|e| crate::localized!("切换目录失败: {e}", "Failed to change directory: {e}"))
+    /// 编码未判定时中文路径按 UTF-8 失败，很可能服务器用的是 GBK：切换后由调用方按 GBK 重试一次
+    fn should_retry_as_gbk(&self, path: &str) -> bool {
+        self.path_encoding.is_auto() && !path.is_ascii() && matches!(self.stream, FtpStream::Plain(_))
     }
 
+    fn switch_to_gbk(&mut self) {
+        self.path_encoding = PathEncoding::Legacy(encoding_rs::GBK);
+    }
+
+    /// GBK 重试仍失败则回到未判定状态，避免把 UTF-8 服务器误判成 GBK
+    fn restore_if_unresolved(&mut self, result: &Result<(), String>) {
+        if result.is_err() {
+            self.path_encoding = PathEncoding::Auto;
+        }
+    }
+
+    /// 非 UTF-8 站点的明文连接：路径需按服务器编码以原始字节发送
+    fn needs_raw_paths(&self) -> bool {
+        matches!(self.path_encoding, PathEncoding::Legacy(_)) && matches!(self.stream, FtpStream::Plain(_))
+    }
+
+    /// 用目录列表字节判定 auto 模式的编码（仅未判定时生效，判定后不再翻转）
+    fn detect_from_listing(&mut self, raw: &[u8]) {
+        if self.path_encoding.is_auto() {
+            if let Some(detected) = PathEncoding::from_listing(raw) {
+                self.path_encoding = detected;
+            }
+        }
+    }
+
+    fn plain_mut(&mut self) -> Result<&mut AsyncFtpStream, String> {
+        match &mut self.stream {
+            FtpStream::Plain(f) => Ok(f),
+            FtpStream::Tls(_) => Err(crate::localized!("内部错误：TLS 连接不支持原始字节命令", "Internal error: raw commands are not supported on TLS connections")),
+        }
+    }
+
+    /// 发送带路径的原始命令；`expected` 为可接受的响应码
+    async fn raw_path_command(&mut self, verb: &str, path: &str, expected: &[Status]) -> Result<suppaftp::types::Response, String> {
+        let bytes = self.path_encoding.encode(path);
+        raw_command(self.plain_mut()?, verb, Some((bytes.as_slice(), path)), expected).await
+    }
+
+    async fn cwd(&mut self, path: &str) -> Result<(), String> {
+        let result = if self.needs_raw_paths() {
+            self.raw_path_command("CWD", path, &[Status::RequestedFileActionOk]).await.map(|_| ())
+        } else {
+            let result = fwd!(self.cwd(path)).map_err(|e| e.to_string());
+            if result.is_err() && self.should_retry_as_gbk(path) {
+                self.switch_to_gbk();
+                let retried = self.raw_path_command("CWD", path, &[Status::RequestedFileActionOk]).await.map(|_| ());
+                self.restore_if_unresolved(&retried);
+                return retried;
+            }
+            result
+        };
+        result.map_err(|e| crate::localized!("切换目录失败: {e}", "Failed to change directory: {e}"))
+    }
+
+    /// 服务器回显的路径（如 PWD 的 257 "<path>"）同样是服务器编码，原始模式下需自行解析
     async fn pwd(&mut self) -> Result<String, String> {
-        fwd!(self.pwd()).map_err(|e| crate::localized!("获取当前目录失败: {e}", "Failed to get current directory: {e}"))
+        let pwd_err = |e: String| crate::localized!("获取当前目录失败: {e}", "Failed to get current directory: {e}");
+        if self.needs_raw_paths() {
+            let resp = self
+                .plain_mut()?
+                .custom_command("PWD", &[Status::PathCreated])
+                .await
+                .map_err(|e| pwd_err(e.to_string()))?;
+            let text = self.path_encoding.decode(&resp.body);
+            let path = match (text.find('"'), text.rfind('"')) {
+                (Some(start), Some(end)) if end > start => text[start + 1..end].to_string(),
+                _ => text.trim().to_string(),
+            };
+            return Ok(path);
+        }
+        fwd!(self.pwd()).map_err(|e| pwd_err(e.to_string()))
     }
 
     async fn mkdir(&mut self, path: &str) -> Result<(), String> {
-        fwd!(self.mkdir(path)).map_err(|e| crate::localized!("创建目录失败: {e}", "Failed to create directory: {e}"))
+        let result = if self.needs_raw_paths() {
+            self.raw_path_command("MKD", path, &[Status::PathCreated]).await.map(|_| ())
+        } else {
+            fwd!(self.mkdir(path)).map_err(|e| e.to_string())
+        };
+        result.map_err(|e| crate::localized!("创建目录失败: {e}", "Failed to create directory: {e}"))
     }
 
     async fn delete(&mut self, path: &str) -> Result<(), String> {
+        let delete_err = |e: String| crate::localized!("删除失败: {e}", "Deletion failed: {e}");
+        if self.needs_raw_paths() {
+            if self.raw_path_command("DELE", path, &[Status::RequestedFileActionOk]).await.is_ok() {
+                return Ok(());
+            }
+            return self
+                .raw_path_command("RMD", path, &[Status::RequestedFileActionOk])
+                .await
+                .map(|_| ())
+                .map_err(delete_err);
+        }
         match fwd!(self.rm(path)) {
             Ok(_) => Ok(()),
-            Err(_) => fwd!(self.rmdir(path)).map_err(|e| crate::localized!("删除失败: {e}", "Deletion failed: {e}")),
+            Err(e) => fwd!(self.rmdir(path)).map_err(|_| delete_err(e.to_string())),
         }
     }
 
     async fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        fwd!(self.rename(from, to)).map_err(|e| crate::localized!("重命名失败: {e}", "Rename failed: {e}"))
+        let rename_err = |e: String| crate::localized!("重命名失败: {e}", "Rename failed: {e}");
+        if self.needs_raw_paths() {
+            self.raw_path_command("RNFR", from, &[Status::RequestFilePending]).await.map_err(rename_err)?;
+            return self
+                .raw_path_command("RNTO", to, &[Status::RequestedFileActionOk])
+                .await
+                .map(|_| ())
+                .map_err(rename_err);
+        }
+        fwd!(self.rename(from, to)).map_err(|e| rename_err(e.to_string()))
     }
 
     async fn size(&mut self, path: &str) -> Option<u64> {
-        fwd!(self.size(path)).ok().map(|s: usize| s as u64)
+        if self.needs_raw_paths() {
+            let resp = self.raw_path_command("SIZE", path, &[Status::File]).await.ok()?;
+            return parse_size_reply(&resp.body);
+        }
+        let size = fwd!(self.size(path)).ok().map(|s: usize| s as u64);
+        if size.is_none() && self.should_retry_as_gbk(path) {
+            self.switch_to_gbk();
+            let retried = self
+                .raw_path_command("SIZE", path, &[Status::File])
+                .await
+                .ok()
+                .and_then(|resp| parse_size_reply(&resp.body));
+            if retried.is_none() {
+                self.path_encoding = PathEncoding::Auto;
+            }
+            return retried;
+        }
+        size
     }
 
     async fn feat_mlst(&mut self) -> bool {
@@ -178,47 +412,22 @@ impl FtpConn {
     }
 
     /// 原始字节目录列表（明文连接）：PASV → 自建数据连接 → LIST/MLSD → 读原始字节。
-    /// 保证 GBK 等非 UTF-8 文件名不丢失字节。
+    /// 保证 GBK 等非 UTF-8 文件名不丢失字节；带路径时路径按服务器编码发送。
     async fn raw_lines(&mut self, control_host: &str, proxy: Option<&Proxy>, path: Option<&str>, mlsd: bool) -> Result<Vec<u8>, String> {
-        let resp = arm2!(self, f => {
-            f.custom_command("PASV", &[Status::PassiveMode])
-                .await
-                .map_err(|e| crate::localized!("进入被动模式失败: {e}", "Failed to enter passive mode: {e}"))
-        })?;
-        let body = String::from_utf8_lossy(&resp.body).to_string();
-        let (ip, port) = parse_pasv(&body).ok_or_else(|| crate::localized!("解析被动模式地址失败: {body}", "Failed to parse passive mode address: {body}"))?;
-        let connect_ip = pick_data_ip(&ip, control_host);
-        let mut data = match proxy {
-            Some(p) => dial_via_proxy(p, &connect_ip, port).await?,
-            None => async_std::net::TcpStream::connect((connect_ip.as_str(), port))
-                .await
-                .map_err(|e| crate::localized!("建立数据连接失败: {e}", "Failed to establish data connection: {e}"))?,
-        };
-        let cmd = match (mlsd, path) {
-            (true, Some(p)) => format!("MLSD {p}"),
-            (true, None) => "MLSD".to_string(),
-            (false, Some(p)) => format!("LIST {p}"),
-            (false, None) => "LIST".to_string(),
-        };
-        arm2!(self, f => {
-            f.custom_command(cmd.as_str(), &[Status::AboutToSend, Status::AlreadyOpen])
-                .await
-                .map_err(|e| crate::localized!("发送列表命令失败: {e}", "Failed to send directory listing command: {e}"))
-        })?;
+        let verb = if mlsd { "MLSD" } else { "LIST" };
+        let arg = path.map(|p| (self.path_encoding.encode(p), p));
+        let f = self.plain_mut()?;
+        let mut data = open_data_connection(f, control_host, proxy).await?;
+        let list_err = |e: String| crate::localized!("发送列表命令失败: {e}", "Failed to send directory listing command: {e}");
+        let read_err = |e: std::io::Error| crate::localized!("读取目录数据失败: {e}", "Failed to read directory data: {e}");
         let mut buf = Vec::new();
-        data.read_to_end(&mut buf)
-            .await
-            .map_err(|e| crate::localized!("读取目录数据失败: {e}", "Failed to read directory data: {e}"))?;
+        // 数据连接先于 LIST 建立；读取失败也要读完收尾响应，避免控制连接残留未处理回复
+        let arg = arg.as_ref().map(|(b, p)| (b.as_slice(), *p));
+        raw_command(f, verb, arg, &[Status::AboutToSend, Status::AlreadyOpen]).await.map_err(list_err)?;
+        let read_result = data.read_to_end(&mut buf).await.map_err(read_err);
         drop(data);
-        arm2!(self, f => {
-            f.read_response_in(&[
-                Status::ClosingDataConnection,
-                Status::RequestedFileActionOk,
-                Status::Closing,
-            ])
-            .await
-            .map_err(|e| crate::localized!("列表命令收尾失败: {e}", "Failed to finish directory listing command: {e}"))
-        })?;
+        finish_data_command(self.plain_mut()?, "列表命令").await?;
+        read_result?;
         Ok(buf)
     }
 
@@ -231,8 +440,13 @@ impl FtpConn {
         total: u64,
         base: u64,
         event_tx: &Sender<UiEvent>,
+        control_host: &str,
+        proxy: Option<&Proxy>,
     ) -> Result<(), String> {
-        arm2!(self, f => {
+        if self.needs_raw_paths() {
+            return self.raw_download_file(remote, local, id, total, base, event_tx, control_host, proxy).await;
+        }
+        let result = arm2!(self, f => {
             let offset = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
             if total > 0 && offset >= total {
                 return Ok(());
@@ -275,7 +489,14 @@ impl FtpConn {
                 .await
                 .map_err(|e| crate::localized!("下载数据流收尾失败: {e}", "Failed to finish download stream: {e}"))?;
             Ok(())
-        })
+        });
+        if result.as_ref().is_err_and(|e: &String| e.starts_with("下载失败") || e.starts_with("Download failed")) && self.should_retry_as_gbk(remote) {
+            self.switch_to_gbk();
+            let retried = self.raw_download_file(remote, local, id, total, base, event_tx, control_host, proxy).await;
+            self.restore_if_unresolved(&retried);
+            return retried;
+        }
+        result
     }
 
     /// 上传单个文件（远端已存在部分时 APPE 续传）
@@ -286,8 +507,13 @@ impl FtpConn {
         id: u64,
         base: u64,
         event_tx: &Sender<UiEvent>,
+        control_host: &str,
+        proxy: Option<&Proxy>,
     ) -> Result<(), String> {
-        arm2!(self, f => {
+        if self.needs_raw_paths() {
+            return self.raw_upload_file(local, remote, id, base, event_tx, control_host, proxy).await;
+        }
+        let result = arm2!(self, f => {
             let size = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
             let remote_size = f.size(remote).await.unwrap_or(0) as u64;
             let offset = if remote_size > 0 && remote_size < size { remote_size } else { 0 };
@@ -325,7 +551,135 @@ impl FtpConn {
                 .await
                 .map_err(|e| crate::localized!("上传数据流收尾失败: {e}", "Failed to finish upload stream: {e}"))?;
             Ok(())
-        })
+        });
+        if result.as_ref().is_err_and(|e: &String| e.starts_with("上传失败") || e.starts_with("Upload failed")) && self.should_retry_as_gbk(remote) {
+            self.switch_to_gbk();
+            let retried = self.raw_upload_file(local, remote, id, base, event_tx, control_host, proxy).await;
+            self.restore_if_unresolved(&retried);
+            return retried;
+        }
+        result
+    }
+
+    /// 非 UTF-8 站点的下载：RETR 路径按服务器编码发送，其余流程同上
+    #[allow(clippy::too_many_arguments)]
+    async fn raw_download_file(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        id: u64,
+        total: u64,
+        base: u64,
+        event_tx: &Sender<UiEvent>,
+        control_host: &str,
+        proxy: Option<&Proxy>,
+    ) -> Result<(), String> {
+        let offset = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        if total > 0 && offset >= total {
+            return Ok(());
+        }
+        let bytes = self.path_encoding.encode(remote);
+        let f = self.plain_mut()?;
+        if offset > 0 {
+            f.resume_transfer(offset as usize)
+                .await
+                .map_err(|e| crate::localized!("续传失败: {e}", "Failed to resume transfer: {e}"))?;
+        }
+        let mut data = open_data_connection(f, control_host, proxy).await?;
+        raw_command(f, "RETR", Some((bytes.as_slice(), remote)), &[Status::AboutToSend, Status::AlreadyOpen])
+            .await
+            .map_err(|e| crate::localized!("下载失败: {e}", "Download failed: {e}"))?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(offset == 0)
+            .append(offset > 0)
+            .open(local)
+            .await
+            .map_err(|e| crate::localized!("打开本地文件失败: {e}", "Failed to open local file: {e}"))?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut transferred = base + offset;
+        let copy_result = loop {
+            let n = match data.read(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => break Err(crate::localized!("读取数据失败: {e}", "Failed to read data: {e}")),
+            };
+            if n == 0 {
+                break Ok(());
+            }
+            if let Err(e) = file.write_all(&buf[..n]).await {
+                break Err(crate::localized!("写入本地文件失败: {e}", "Failed to write to local file: {e}"));
+            }
+            transferred += n as u64;
+            let _ = event_tx.send(UiEvent::TransferProgress { id, transferred });
+        };
+        let flush_result = file.flush().await.map_err(|e| crate::localized!("写入失败: {e}", "Write failed: {e}"));
+        drop(file);
+        drop(data);
+        finish_data_command(self.plain_mut()?, "下载数据流").await?;
+        copy_result?;
+        flush_result?;
+        Ok(())
+    }
+
+    /// 非 UTF-8 站点的上传：SIZE / STOR / APPE 路径按服务器编码发送
+    async fn raw_upload_file(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        id: u64,
+        base: u64,
+        event_tx: &Sender<UiEvent>,
+        control_host: &str,
+        proxy: Option<&Proxy>,
+    ) -> Result<(), String> {
+        let size = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        let bytes = self.path_encoding.encode(remote);
+        let f = self.plain_mut()?;
+        let remote_size = raw_command(f, "SIZE", Some((bytes.as_slice(), remote)), &[Status::File])
+            .await
+            .ok()
+            .and_then(|resp| parse_size_reply(&resp.body))
+            .unwrap_or(0);
+        let offset = if remote_size > 0 && remote_size < size { remote_size } else { 0 };
+        let verb = if offset > 0 { "APPE" } else { "STOR" };
+        let mut data = open_data_connection(f, control_host, proxy).await?;
+        let open_err = |e: String| {
+            if offset > 0 {
+                crate::localized!("续传打开远程文件失败: {e}", "Failed to open remote file for resume: {e}")
+            } else {
+                crate::localized!("上传失败: {e}", "Upload failed: {e}")
+            }
+        };
+        raw_command(f, verb, Some((bytes.as_slice(), remote)), &[Status::AlreadyOpen, Status::AboutToSend])
+            .await
+            .map_err(open_err)?;
+        let mut file = tokio::fs::File::open(local)
+            .await
+            .map_err(|e| crate::localized!("打开本地文件失败: {e}", "Failed to open local file: {e}"))?;
+        if offset > 0 {
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|e| crate::localized!("本地文件定位失败: {e}", "Failed to seek local file: {e}"))?;
+        }
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut transferred = base + offset;
+        let copy_result = loop {
+            let n = match file.read(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => break Err(crate::localized!("读取本地文件失败: {e}", "Failed to read local file: {e}")),
+            };
+            if n == 0 {
+                break Ok(());
+            }
+            if let Err(e) = data.write_all(&buf[..n]).await {
+                break Err(crate::localized!("发送数据失败: {e}", "Failed to send data: {e}"));
+            }
+            transferred += n as u64;
+            let _ = event_tx.send(UiEvent::TransferProgress { id, transferred });
+        };
+        drop(data);
+        finish_data_command(self.plain_mut()?, "上传数据流").await?;
+        copy_result
     }
 }
 
@@ -400,8 +754,38 @@ impl FtpConn {
         base: u64,
         data_tx: tokio::sync::mpsc::Sender<crate::bus::PipeMsg>,
         event_tx: &Sender<UiEvent>,
+        control_host: &str,
+        proxy: Option<&Proxy>,
     ) -> Result<(), String> {
-        arm2!(self, f => {
+        if self.needs_raw_paths() {
+            let bytes = self.path_encoding.encode(remote);
+            let f = self.plain_mut()?;
+            let mut data = open_data_connection(f, control_host, proxy).await?;
+            raw_command(f, "RETR", Some((bytes.as_slice(), remote)), &[Status::AboutToSend, Status::AlreadyOpen])
+                .await
+                .map_err(|e| crate::localized!("打开远程源文件失败: {e}", "Failed to open remote source file: {e}"))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut transferred = base;
+            let read_result = loop {
+                let n = match data.read(&mut buf).await {
+                    Ok(n) => n,
+                    Err(e) => break Err(crate::localized!("读取源数据失败: {e}", "Failed to read source data: {e}")),
+                };
+                if n == 0 {
+                    break Ok(());
+                }
+                if data_tx.send(crate::bus::PipeMsg::Data(buf[..n].to_vec())).await.is_err() {
+                    break Ok(()); // 目标端已放弃
+                }
+                transferred += n as u64;
+                let _ = event_tx.send(UiEvent::TransferProgress { id, transferred });
+            };
+            drop(data);
+            finish_data_command(self.plain_mut()?, "源数据流").await?;
+            let _ = data_tx.send(crate::bus::PipeMsg::End).await;
+            return read_result;
+        }
+        let result = arm2!(self, f => {
             let mut stream = f
                 .retr_as_stream(remote)
                 .await
@@ -431,7 +815,14 @@ impl FtpConn {
                 .map_err(|e| crate::localized!("源数据流收尾失败: {e}", "Failed to finish source stream: {e}"))?;
             let _ = data_tx.send(crate::bus::PipeMsg::End).await;
             Ok(())
-        })
+        });
+        if result.as_ref().is_err_and(|e: &String| e.starts_with("打开远程源文件失败") || e.starts_with("Failed to open remote source file")) && self.should_retry_as_gbk(remote) {
+            self.switch_to_gbk();
+            let retried = Box::pin(self.read_chunks(remote, id, base, data_tx.clone(), event_tx, control_host, proxy)).await;
+            self.restore_if_unresolved(&retried);
+            return retried;
+        }
+        result
     }
 
     /// 流水线写入：消费数据块写入远程文件（收到 End 表示成功）
@@ -439,8 +830,38 @@ impl FtpConn {
         &mut self,
         remote: &str,
         mut data_rx: tokio::sync::mpsc::Receiver<crate::bus::PipeMsg>,
+        control_host: &str,
+        proxy: Option<&Proxy>,
     ) -> Result<(), String> {
-        arm2!(self, f => {
+        if self.needs_raw_paths() {
+            let bytes = self.path_encoding.encode(remote);
+            let f = self.plain_mut()?;
+            let mut data = open_data_connection(f, control_host, proxy).await?;
+            raw_command(f, "STOR", Some((bytes.as_slice(), remote)), &[Status::AlreadyOpen, Status::AboutToSend])
+                .await
+                .map_err(|e| crate::localized!("打开远程目标文件失败: {e}", "Failed to open remote destination file: {e}"))?;
+            let mut complete = false;
+            while let Some(msg) = data_rx.recv().await {
+                match msg {
+                    crate::bus::PipeMsg::Data(b) => {
+                        data.write_all(&b)
+                            .await
+                            .map_err(|e| crate::localized!("写入目标数据失败: {e}", "Failed to write destination data: {e}"))?;
+                    }
+                    crate::bus::PipeMsg::End => {
+                        complete = true;
+                        break;
+                    }
+                }
+            }
+            drop(data);
+            finish_data_command(self.plain_mut()?, "目标数据流").await?;
+            if !complete {
+                return Err(crate::localized!("源端读取中断", "Source read interrupted"));
+            }
+            return Ok(());
+        }
+        let result = arm2!(self, f => {
             let mut stream = f
                 .put_with_stream(remote)
                 .await
@@ -467,7 +888,14 @@ impl FtpConn {
                 .await
                 .map_err(|e| crate::localized!("目标数据流收尾失败: {e}", "Failed to finish destination stream: {e}"))?;
             Ok(())
-        })
+        });
+        if result.as_ref().is_err_and(|e: &String| e.starts_with("打开远程目标文件失败") || e.starts_with("Failed to open remote destination file")) && self.should_retry_as_gbk(remote) {
+            self.switch_to_gbk();
+            let retried = Box::pin(self.write_chunks(remote, data_rx, control_host, proxy)).await;
+            self.restore_if_unresolved(&retried);
+            return retried;
+        }
+        result
     }
 }
 
@@ -521,9 +949,13 @@ impl FtpSession {
                 b
             }
         };
-        let raw: Vec<u8> = match &self.conn {
-            FtpConn::Plain(_) => self.conn.raw_lines(&self.control_host.clone(), self.proxy.as_ref(), None, mlsd).await?,
-            FtpConn::Tls(_) => self.conn.string_lines(None, mlsd).await?.join("\n").into_bytes(),
+        let raw: Vec<u8> = match &self.conn.stream {
+            FtpStream::Plain(_) => {
+                let raw = self.conn.raw_lines(&self.control_host.clone(), self.proxy.as_ref(), None, mlsd).await?;
+                self.conn.detect_from_listing(&raw);
+                raw
+            }
+            FtpStream::Tls(_) => self.conn.string_lines(None, mlsd).await?.join("\n").into_bytes(),
         };
         let entries = crate::session::list_parse::parse_dir_listing_with_timezone(
             &raw, self.decoder.as_ref(), self.timezone_offset_minutes,
@@ -532,11 +964,13 @@ impl FtpSession {
     }
 
     pub async fn download_file(&mut self, remote: &str, local: &Path, id: u64, total: u64, base: u64, event_tx: &Sender<UiEvent>) -> Result<(), String> {
-        self.conn.download_file(remote, local, id, total, base, event_tx).await
+        let (host, proxy) = (self.control_host.clone(), self.proxy.clone());
+        self.conn.download_file(remote, local, id, total, base, event_tx, &host, proxy.as_ref()).await
     }
 
     pub async fn upload_file(&mut self, local: &Path, remote: &str, id: u64, base: u64, event_tx: &Sender<UiEvent>) -> Result<(), String> {
-        self.conn.upload_file(local, remote, id, base, event_tx).await
+        let (host, proxy) = (self.control_host.clone(), self.proxy.clone());
+        self.conn.upload_file(local, remote, id, base, event_tx, &host, proxy.as_ref()).await
     }
 
     pub async fn read_chunks(
@@ -547,7 +981,8 @@ impl FtpSession {
         data_tx: tokio::sync::mpsc::Sender<crate::bus::PipeMsg>,
         event_tx: &Sender<UiEvent>,
     ) -> Result<(), String> {
-        self.conn.read_chunks(remote, id, base, data_tx, event_tx).await
+        let (host, proxy) = (self.control_host.clone(), self.proxy.clone());
+        self.conn.read_chunks(remote, id, base, data_tx, event_tx, &host, proxy.as_ref()).await
     }
 
     pub async fn write_chunks(
@@ -555,8 +990,14 @@ impl FtpSession {
         remote: &str,
         data_rx: tokio::sync::mpsc::Receiver<crate::bus::PipeMsg>,
     ) -> Result<(), String> {
-        self.conn.write_chunks(remote, data_rx).await
+        let (host, proxy) = (self.control_host.clone(), self.proxy.clone());
+        self.conn.write_chunks(remote, data_rx, &host, proxy.as_ref()).await
     }
+}
+
+/// SIZE 回复形如 "213 <size>"（响应体含状态行）
+fn parse_size_reply(body: &[u8]) -> Option<u64> {
+    String::from_utf8_lossy(body).split_whitespace().last()?.parse::<u64>().ok()
 }
 
 fn parse_pasv(body: &str) -> Option<(String, u16)> {
@@ -1059,6 +1500,24 @@ mod tests {
 
     async fn connect_test() -> FtpSession {
         FtpSession::connect(&test_site(), None).await.expect("连接失败")
+    }
+
+    #[test]
+    fn path_encoding_detects_server_encoding_from_listing() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("项目名");
+        let mut line = b"-rw-r--r-- 1 u g 1 Jan 01 12:00 ".to_vec();
+        line.extend_from_slice(&gbk);
+        assert_eq!(PathEncoding::from_listing(&line), Some(PathEncoding::Legacy(encoding_rs::GBK)));
+        assert_eq!(PathEncoding::from_listing("drwxr-xr-x 中文名".as_bytes()), Some(PathEncoding::Utf8));
+        // 纯 ASCII 列表无法区分编码
+        assert_eq!(PathEncoding::from_listing(b"drwxr-xr-x mixed"), None);
+    }
+
+    #[test]
+    fn path_encoding_sends_the_same_bytes_the_listing_returned() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("项目名");
+        assert_eq!(PathEncoding::Legacy(encoding_rs::GBK).encode("/项目名"), [&b"/"[..], &gbk].concat());
+        assert_eq!(PathEncoding::Auto.encode("/项目名"), "/项目名".as_bytes());
     }
 
     #[tokio::test]
